@@ -1,0 +1,13 @@
+﻿<Project>
+  <PropertyGroup>
+    <!-- APIs Bluetooth LE natives de Windows (Windows.Devices.Bluetooth) via la projection WinRT. -->
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <Version>1.2.1</Version>
+    <Product>PersonifyFromPC</Product>
+    <Description>Pilotage BLE d'un module Distech / Acuity "my Personify" depuis Windows.</Description>
+  </PropertyGroup>
+</Project>

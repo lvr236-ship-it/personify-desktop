@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>personify-cli</AssemblyName>
+    <RootNamespace>PersonifyFromPC.Cli</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\PersonifyFromPC.Core\PersonifyFromPC.Core.csproj" />
+  </ItemGroup>
+</Project>

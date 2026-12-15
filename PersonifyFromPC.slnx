@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/PersonifyFromPC.Cli/PersonifyFromPC.Cli.csproj" />
+    <Project Path="src/PersonifyFromPC.Core/PersonifyFromPC.Core.csproj" />
+  </Folder>
+  <Folder Name="/src/PersonifyFromPC.App/">
+    <Project Path="src/PersonifyFromPC.App/PersonifyFromPC.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/PersonifyFromPC.Tests/PersonifyFromPC.Tests.csproj" />
+  </Folder>
+</Solution>
