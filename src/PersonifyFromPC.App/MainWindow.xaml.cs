@@ -108,6 +108,10 @@ public partial class MainWindow : Window
             await _vm.ConnectSelectedAsync();
     }
     private void OnRetryNow(object sender, RoutedEventArgs e) => _vm.RetryNow();
+    private async void OnAuthenticate(object sender, RoutedEventArgs e)
+    {
+        if (!_closingDone && !Snapshot.Demo) await _vm.AuthenticateAsync();
+    }
 
     private void OnLightOff(object sender, RoutedEventArgs e) => _vm.LightLevel = 0;
     private void OnLightFull(object sender, RoutedEventArgs e) => _vm.LightLevel = 100;

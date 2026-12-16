@@ -30,6 +30,7 @@ public class RoomMenuTests
         public event EventHandler<ModuleState>? StateUpdated { add { } remove { } }
         public void Start() => Starts++;
         public void RetryNow() { }
+        public Task AuthenticateAsync() => Task.CompletedTask;
         public void Report(LinkState state) => StatusChanged?.Invoke(this, new(state, "État simulé"));
         public Func<ControlPoint, float?, Task<WriteOutcome>> CaptureWriter() => async (_, _) =>
         {

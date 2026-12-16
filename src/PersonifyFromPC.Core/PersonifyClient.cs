@@ -20,7 +20,7 @@ public enum LinkState
     Blocked,
 }
 
-public sealed record LinkStatus(LinkState State, string Message, DateTimeOffset? NextAttempt = null);
+public sealed record LinkStatus(LinkState State, string Message, DateTimeOffset? NextAttempt = null, bool CanAuthenticate = false);
 
 public sealed record WriteOutcome(bool Success, string Message)
 {
@@ -33,6 +33,7 @@ public interface IRoomConnection : IAsyncDisposable
     event EventHandler<ModuleState>? StateUpdated;
     void Start();
     void RetryNow();
+    Task AuthenticateAsync();
     Func<ControlPoint, float?, Task<WriteOutcome>>? CaptureWriter();
 }
 
@@ -64,7 +65,9 @@ public sealed class PersonifyClient : IRoomConnection
     private const string BusyHint =
         "Module injoignable. Il n'accepte qu'une connexion à la fois : si l'app my Personify est ouverte sur un téléphone à proximité, ferme-la. Nouvelle tentative automatique.";
 
-    private const string ReadOnlyHint = "Commandes indisponibles : Windows ne confirme pas la liaison protégée nécessaire. Si vous êtes autorisé et que le module le permet, utilisez l’appairage authentifié officiel de Windows et de l’équipement, puis cliquez sur Libérer et resélectionnez la même salle.";
+    private const string ReadOnlyHint = "Le canal d’écriture chiffré et authentifié du module n’est pas disponible. Lecture seule.";
+    private const string UnknownAccess = "Windows ne confirme pas l’accès au service de commande. Lecture seule.";
+    private const string AuthHint = "Le module demande une authentification ou un chiffrement supplémentaire. Aucune commande ne sera rejouée.";
     private readonly ConfirmedRoom? _diagnostic;
     private readonly ManualRoom? _manual;
     private readonly Func<CancellationToken, Task<string?>> _checkAdapter = CheckAdapterAsync;
@@ -72,12 +75,13 @@ public sealed class PersonifyClient : IRoomConnection
     private readonly SemaphoreSlim _gattLock = new(1, 1);
     private readonly object _signalGate = new();
     private readonly DispatchGate _dispatch = new();
+    private readonly Action<Action>? _postToUi;
 
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
     private int _started;
     private volatile GattLink? _link;
-    private volatile bool _commandsClosed;
+    private volatile string? _commandRefusal;
     private string? _securityFailure;
     private TaskCompletionSource _wake = NewSignal();
 
@@ -103,21 +107,30 @@ public sealed class PersonifyClient : IRoomConnection
         Func<CancellationToken, Task<string?>> checkAdapter)
     {
         _manual = room ?? throw new ArgumentNullException(nameof(room));
+        _postToUi = postToUi;
         _checkAdapter = checkAdapter;
         _open = async ct =>
         {
             room.RequireTypedAddress(); // jamais de repli sur la surcharge sans type
             // L'appel WinRT susceptible de demander le consentement appartient au dispatcher WPF.
-            var started = new TaskCompletionSource<Task<GattLink?>?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            postToUi(() =>
-            {
-                try { started.TrySetResult(_dispatch.Begin(() => ct.IsCancellationRequested ? null
-                    : openByAddress(room.Address, room.AddressType, ct))); }
-                catch (Exception ex) { started.TrySetException(ex); }
-            });
-            var pending = await started.Task.ConfigureAwait(false);
-            return pending is null ? null : await pending.ConfigureAwait(false);
+            return await OnUiAsync(() => openByAddress(room.Address, room.AddressType, ct), ct).ConfigureAwait(false);
         };
+    }
+
+    private Task<T> OnUiAsync<T>(Func<Task<T>> start, CancellationToken ct)
+    {
+        var started = new TaskCompletionSource<Task<T>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _postToUi!(() =>
+        {
+            try
+            {
+                var operation = _dispatch.Begin(() => ct.IsCancellationRequested ? null : start());
+                if (operation is null) started.TrySetCanceled(ct);
+                else started.TrySetResult(operation);
+            }
+            catch (Exception ex) { started.TrySetException(ex); }
+        });
+        return started.Task.Unwrap();
     }
 
     private static async Task<GattLink?> OpenAddressAsync(ulong address, BluetoothAddressType type, CancellationToken ct)
@@ -196,12 +209,14 @@ public sealed class PersonifyClient : IRoomConnection
     public Func<ControlPoint, float?, Task<WriteOutcome>>? CaptureWriter()
     {
         var link = _link;
-        if (link is null || !link.Writable || link.Ended.Task.IsCompleted || link.Lifetime.IsCancellationRequested) return null;
-        return (point, value) => value.HasValue ? WriteAsync(link, point, value.Value, default)
-            : WriteAutoAsync(link, point, default);
+        if (link is null) return null;
+        int epoch = Volatile.Read(ref link.WriteEpoch);
+        if (!link.Writable || link.Ended.Task.IsCompleted || link.Lifetime.IsCancellationRequested) return null;
+        return (point, value) => value.HasValue ? WriteAsync(link, point, value.Value, default, epoch)
+            : WriteAutoAsync(link, point, default, epoch);
     }
 
-    private Task<WriteOutcome> WriteAsync(GattLink? link, ControlPoint point, float value, CancellationToken ct)
+    private Task<WriteOutcome> WriteAsync(GattLink? link, ControlPoint point, float value, CancellationToken ct, int? epoch = null)
     {
         byte[] payload;
         try
@@ -212,14 +227,14 @@ public sealed class PersonifyClient : IRoomConnection
         {
             return Task.FromResult(new WriteOutcome(false, ex.Message));
         }
-        return WritePayloadAsync(link, point, $"{point.Key}={point.Clamp(value)}", payload, ct);
+        return WritePayloadAsync(link, point, $"{point.Key}={point.Clamp(value)}", payload, ct, epoch);
     }
 
     /// <summary>Passe le point en mode Auto (consigne NaN, cahier des charges §5.3).</summary>
     public Task<WriteOutcome> WriteAutoAsync(ControlPoint point, CancellationToken ct = default) =>
         WriteAutoAsync(_link, point, ct);
 
-    private Task<WriteOutcome> WriteAutoAsync(GattLink? link, ControlPoint point, CancellationToken ct)
+    private Task<WriteOutcome> WriteAutoAsync(GattLink? link, ControlPoint point, CancellationToken ct, int? epoch = null)
     {
         byte[] payload;
         try
@@ -230,13 +245,14 @@ public sealed class PersonifyClient : IRoomConnection
         {
             return Task.FromResult(new WriteOutcome(false, ex.Message));
         }
-        return WritePayloadAsync(link, point, $"{point.Key}=Auto", payload, ct);
+        return WritePayloadAsync(link, point, $"{point.Key}=Auto", payload, ct, epoch);
     }
 
-    private async Task<WriteOutcome> WritePayloadAsync(GattLink? link, ControlPoint point, string description, byte[] payload, CancellationToken ct)
+    private async Task<WriteOutcome> WritePayloadAsync(GattLink? link, ControlPoint point, string description, byte[] payload, CancellationToken ct, int? epoch)
     {
-        if (link is null)
-            return new WriteOutcome(false, "Pas connecté au module.");
+        if (link is null) return new(false, "Pas connecté au module.");
+        epoch ??= Volatile.Read(ref link.WriteEpoch);
+        if (!link.Writable) return new(false, _commandRefusal ?? "Aucun canal de commande actif.");
 
         await _gattLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -245,28 +261,35 @@ public sealed class PersonifyClient : IRoomConnection
                 return new WriteOutcome(false, "Connexion libérée ou perdue.");
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, link.Lifetime);
             ct = lifetime.Token;
-            if (!link.Writable || !await HasFreshBondAsync(link, ct).ConfigureAwait(false))
-                return ReadOnly(link);
             var operation = _dispatch.Begin(() =>
             {
-                if (!CanUse(link) || ct.IsCancellationRequested) return null;
-                RequireSameDevice(link);
-                if (!link.CurrentBond.Authorizes(link.Peer) || !link.CommandProtected
-                    || !link.Writable || !CanUse(link) || ct.IsCancellationRequested)
-                    return null;
-                return link.SubmitAsync(payload, ct); // soumission WinRT synchrone avant le premier await
+                lock (link.NativeGate)
+                {
+                    if (!CanUse(link) || ct.IsCancellationRequested || !link.Writable || link.WriteEpoch != epoch) return null;
+                    RequireSameDevice(link);
+                    if (!CheckCommandChannel(link) || !CanUse(link) || ct.IsCancellationRequested) return null;
+                    return link.SubmitAsync(payload, ct); // remise à Windows avant de relâcher les deux verrous
+                }
             });
             if (operation is null)
-                return CanUse(link) && !ct.IsCancellationRequested ? ReadOnly(link) : new(false, "Connexion libérée ou perdue.");
+                return new(false, _commandRefusal ?? "Commande périmée ou connexion libérée.");
             var result = await operation.ConfigureAwait(false);
             Log.Info($"Écriture {description} [{Protocol.ToHex(payload)}] -> {result}");
-            if (result != GattCommunicationStatus.Success)
+            if (result.Status != GattCommunicationStatus.Success)
             {
-                if (result != GattCommunicationStatus.Unreachable)
-                    throw new SecurityException($"Commande protégée refusée ({result}).");
+                if (result.Status != GattCommunicationStatus.Unreachable)
+                {
+                    RequireCurrentAccess(link);
+                    throw GattRefusal("Écriture", result.Status, result.ProtocolError);
+                }
                 link.Ended.TrySetResult(null);
-                return new WriteOutcome(false, DescribeStatus(result));
+                return new WriteOutcome(false, DescribeStatus(result.Status));
             }
+        }
+        catch (Exception ex) when (NeedsAuthentication(ex))
+        {
+            OfferAuthentication(link);
+            return new(false, _commandRefusal ?? ReadOnlyHint);
         }
         catch (OperationCanceledException) when (link.Lifetime.IsCancellationRequested)
         {
@@ -304,48 +327,158 @@ public sealed class PersonifyClient : IRoomConnection
     private bool CanUse(GattLink link) => ReferenceEquals(link, _link) && !link.Ended.Task.IsCompleted
         && !link.Lifetime.IsCancellationRequested && link.Connected;
 
-    private WriteOutcome ReadOnly(GattLink link)
+    private void CloseCommands(GattLink link, string reason, bool requestAuthentication = false)
     {
-        _commandsClosed = true;
-        if (link.Writable)
-        {
-            link.Writable = false;
-            if (CanUse(link)) SetStatus(LinkState.ReadOnly, ReadOnlyHint);
-        }
-        return new(false, ReadOnlyHint);
+        _commandRefusal = reason;
+        link.Writable = false;
+        Interlocked.Increment(ref link.WriteEpoch);
+        link.AuthenticationRequested = requestAuthentication && !link.PairingAttempted;
+        if (CanUse(link)) ReportCommandStatus(link);
     }
 
-    private async Task<bool> HasFreshBondAsync(GattLink link, CancellationToken ct)
+    private void ReportCommandStatus(GattLink link)
     {
-        RequireSameDevice(link);
+        if (link.Writable) SetStatus(LinkState.Connected, "Connecté");
+        else SetStatus(LinkState.ReadOnly, _diagnostic is not null ? "Lecture de diagnostic uniquement." :
+            _commandRefusal ?? ReadOnlyHint, canAuthenticate: link.AuthenticationRequested);
+    }
+
+    private static string? AccessIssue(DeviceAccessStatus access) => access switch
+    {
+        DeviceAccessStatus.Allowed => null,
+        DeviceAccessStatus.DeniedByUser => "Accès au service de commande refusé par l’utilisateur.",
+        DeviceAccessStatus.DeniedBySystem => "Accès au service de commande refusé par Windows ou sa stratégie.",
+        _ => UnknownAccess
+    };
+
+    private static void RequireAllowed(DeviceAccessStatus access)
+    {
+        if (AccessIssue(access) is { } reason) throw new SecurityException(reason);
+    }
+
+    private static void RequireCurrentAccess(GattLink link)
+    {
+        try { RequireAllowed(link.CommandAccess); }
+        catch (Exception ex) when (ex is not SecurityException)
+        { throw new SecurityException(CommandFailure(ex, UnknownAccess), ex); }
+    }
+
+    private bool CheckCommandChannel(GattLink link)
+    {
         try
         {
-            var bond = await link.ReadBondAsync(ct).ConfigureAwait(false);
-            return bond?.Authorizes(link.Peer) == true && link.CurrentBond.Authorizes(link.Peer);
+            RequireCurrentAccess(link);
+            if (!link.CommandProtected) throw new SecurityException(ReadOnlyHint);
+            return true;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
-            return false; // Autorité inaccessible : surtout ne pas remplacer la requête par un instantané.
+            CloseCommands(link, CommandFailure(ex));
+            return false;
         }
     }
 
-    private async Task<bool> PrepareCommandsAsync(GattLink link, CancellationToken ct)
+    private static string CommandFailure(Exception ex, string fallback = ReadOnlyHint) => ex is SecurityException ? ex.Message :
+        IsAccessDenied(ex) ? "Accès au service de commande refusé (origine non précisée par Windows)." : fallback;
+
+    private async Task<bool> PrepareCommandsAsync(GattLink link, CancellationToken ct, bool afterAuthentication = false)
     {
-        if (_commandsClosed || _manual is null) return false;
-        if (await HasFreshBondAsync(link, ct).ConfigureAwait(false))
+        if (_manual is null || (_commandRefusal is not null && !afterAuthentication)) return false;
+        bool granted = false;
+        try
         {
-            try
+            if (!afterAuthentication)
             {
-                if (await link.PrepareProtectedCommandAsync(ct).ConfigureAwait(false)
-                    && link.CommandProtected && link.CurrentBond.Authorizes(link.Peer)) return true;
+                var grant = await OnUiAsync<DeviceAccessStatus?>(async () =>
+                {
+                    Task<DeviceAccessStatus> request;
+                    lock (link.NativeGate)
+                    {
+                        if (link.Ended.Task.IsCompleted || !link.Connected)
+                        {
+                            link.Ended.TrySetResult(null);
+                            return null; // Aucune demande remise à Windows : rien à mémoriser comme refus.
+                        }
+                        RequireSameDevice(link);
+                        request = link.RequestCommandAccessAsync(ct);
+                    }
+                    return await request.ConfigureAwait(false);
+                }, ct).ConfigureAwait(false);
+                if (grant is not { } reply) return false;
+                RequireAllowed(reply); // Même si une coupure a suivi une demande effectivement remise.
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            RequireCurrentAccess(link);
+            granted = true;
+            if (!await link.PrepareProtectedCommandAsync(ct).ConfigureAwait(false)) throw new SecurityException(ReadOnlyHint);
+            return CheckCommandChannel(link);
+        }
+        catch (Exception ex) when (granted && NeedsAuthentication(ex))
+        {
+            // Une exigence ATT n'est pas un accord : ne proposer la cérémonie que si le service l'autorise déjà.
+            OfferAuthentication(link);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            CloseCommands(link, CommandFailure(ex, granted ? ReadOnlyHint : UnknownAccess));
+        }
+        return false;
+    }
+
+    private void OfferAuthentication(GattLink link)
+    {
+        try
+        {
+            RequireCurrentAccess(link);
+            CloseCommands(link, AuthHint, requestAuthentication: true);
+        }
+        catch (Exception ex) { CloseCommands(link, CommandFailure(ex)); }
+    }
+
+    // Un clic explicite, sur le handle encore actif. Aucun payload n'entre dans ce parcours.
+    public async Task AuthenticateAsync()
+    {
+        var link = _link;
+        if (link is null || _manual is null) return;
+        await _gattLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!CanUse(link) || !link.AuthenticationRequested || link.PairingAttempted) return;
+            link.PairingAttempted = true;
+            CloseCommands(link, "Authentification Windows en cours…");
+            var result = await OnUiAsync(() =>
             {
-                Log.Warn("Canal de commande indisponible ; conservation des seules lectures déjà accordées.");
+                lock (link.NativeGate)
+                {
+                    if (!CanUse(link)) throw new SecurityException("Connexion perdue.");
+                    RequireSameDevice(link);
+                    RequireCurrentAccess(link);
+                    return link.PairAsync(link.Lifetime);
+                }
+            }, link.Lifetime).ConfigureAwait(false);
+            if (result is not (DevicePairingResultStatus.Paired or DevicePairingResultStatus.AlreadyPaired))
+                throw new SecurityException(result switch
+                {
+                    DevicePairingResultStatus.PairingCanceled => "Authentification annulée.",
+                    DevicePairingResultStatus.AccessDenied => "Windows a refusé la procédure d’authentification.",
+                    DevicePairingResultStatus.ConnectionRejected => "Authentification refusée par le périphérique.",
+                    DevicePairingResultStatus.ProtectionLevelCouldNotBeMet => "La protection demandée n’est pas disponible.",
+                    _ => $"Authentification non confirmée ({result})."
+                });
+            if (!CanUse(link)) throw new SecurityException("Liaison interrompue pendant l’authentification. Rouvrez explicitement la salle.");
+            RequireSameDevice(link);
+            if (await PrepareCommandsAsync(link, link.Lifetime, afterAuthentication: true).ConfigureAwait(false) && CanUse(link))
+            {
+                _commandRefusal = null;
+                link.Writable = true;
+                ReportCommandStatus(link);
             }
         }
-        _commandsClosed = true; // Pas de nouvelle tentative sur le canal refusé, même après perte du lien.
-        return false;
+        catch (Exception) when (link.Lifetime.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            CloseCommands(link, CommandFailure(ex));
+        }
+        finally { _gattLock.Release(); }
     }
 
     private void Deny(GattLink link, string reason)
@@ -372,8 +505,7 @@ public sealed class PersonifyClient : IRoomConnection
                 if (connect is null)
                 {
                     attempt = 0;
-                    if (_link!.Writable) SetStatus(LinkState.Connected, "Connecté");
-                    else SetStatus(LinkState.ReadOnly, _diagnostic is null ? ReadOnlyHint : "Lecture de diagnostic uniquement.");
+                    ReportCommandStatus(_link!);
                     await PollUntilLostAsync(ct).ConfigureAwait(false);
                     await TeardownAsync().ConfigureAwait(false);
                     if (Volatile.Read(ref _securityFailure) is { } refusal) throw new SecurityException(refusal);
@@ -442,9 +574,11 @@ public sealed class PersonifyClient : IRoomConnection
             // Une lecture réussie n'accorde aucun droit de commande. La CLI reste en lecture seule.
             link.Writable = await PrepareCommandsAsync(link, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            RequireSameDevice(link);
+            if (link.Ended.Task.IsCompleted && await link.Ended.Task.ConfigureAwait(false) is { } reason)
+                throw new SecurityException(reason);
             if (link.Ended.Task.IsCompleted || !link.Connected)
                 return BusyHint;
+            RequireSameDevice(link);
             Log.Info(link.Writable ? "Liaison établie, commandes protégées." : "Liaison établie en lecture seule.");
             _link = link; // Ne rendre la liaison accessible aux commandes qu'après toutes les vérifications.
             pending = null;
@@ -559,8 +693,12 @@ public sealed class PersonifyClient : IRoomConnection
             var blind = await link.ReadArrayAsync(Protocol.BlindArray, ct).ConfigureAwait(false);
             if (temperature is null || light is null || blind is null || link.Ended.Task.IsCompleted)
                 return null;
-            if (link.Writable && (!await HasFreshBondAsync(link, ct).ConfigureAwait(false) || !link.CommandProtected))
-                ReadOnly(link);
+            if (link.Writable) CheckCommandChannel(link);
+            else if (link.AuthenticationRequested)
+            {
+                try { RequireCurrentAccess(link); }
+                catch (Exception ex) { CloseCommands(link, CommandFailure(ex)); }
+            }
             var state = ModuleState.FromArrays(temperature, light, blind);
             LastState = state;
             StateUpdated?.Invoke(this, state);
@@ -637,7 +775,7 @@ public sealed class PersonifyClient : IRoomConnection
         {
             if (result.Status == GattCommunicationStatus.Unreachable)
                 return (null, BusyHint);
-            throw new SecurityException($"Accès à la caractéristique GATT refusé ({result.Status}).");
+            throw GattRefusal("Découverte de la caractéristique", result.Status, result.ProtocolError);
         }
         if (result.Characteristics is not { Count: 1 } characteristics || characteristics[0].Uuid != uuid)
             throw new SecurityException("Caractéristique GATT attendue absente ou ambiguë.");
@@ -647,10 +785,24 @@ public sealed class PersonifyClient : IRoomConnection
     public static string DescribeStatus(GattCommunicationStatus status) => status switch
     {
         GattCommunicationStatus.Unreachable => BusyHint,
-        GattCommunicationStatus.AccessDenied => "Accès refusé par le module.",
+        GattCommunicationStatus.AccessDenied => "Accès Bluetooth refusé (origine non précisée).",
         GattCommunicationStatus.ProtocolError => "Erreur de protocole Bluetooth.",
         _ => $"Erreur Bluetooth ({status}).",
     };
+
+    private sealed class AuthenticationRequiredException() : SecurityException(AuthHint) { }
+
+    private static bool NeedsAuthentication(Exception ex) => ex is AuthenticationRequiredException ||
+        (uint)ex.HResult is 0x80650005 or 0x8065000C or 0x8065000F; // HRESULT ATT, pas E_ACCESSDENIED
+
+    private static SecurityException GattRefusal(string action, GattCommunicationStatus status, byte? att)
+    {
+        if (status != GattCommunicationStatus.ProtocolError || att is null)
+            return new SecurityException($"{action} : {DescribeStatus(status)}");
+        // ATT 0x08 (autorisation insuffisante) n'est PAS une demande d'appairage.
+        return att is 0x05 or 0x0C or 0x0F ? new AuthenticationRequiredException() :
+            new SecurityException($"{action} refusée par le périphérique (ATT 0x{att:X2}).");
+    }
 
     private async Task WaitAsync(TimeSpan delay, CancellationToken ct)
     {
@@ -672,6 +824,10 @@ public sealed class PersonifyClient : IRoomConnection
         try
         {
             _link = null;
+            lock (link.NativeGate)
+            {
+                if (link.RevokedAccess is { } lost) _commandRefusal = AccessIssue(lost);
+            }
             link.Dispose();
         }
         finally
@@ -680,9 +836,9 @@ public sealed class PersonifyClient : IRoomConnection
         }
     }
 
-    private void SetStatus(LinkState state, string message, DateTimeOffset? nextAttempt = null)
+    private void SetStatus(LinkState state, string message, DateTimeOffset? nextAttempt = null, bool canAuthenticate = false)
     {
-        Status = new LinkStatus(state, message, nextAttempt);
+        Status = new LinkStatus(state, message, nextAttempt, canAuthenticate);
         StatusChanged?.Invoke(this, Status);
     }
 
@@ -704,6 +860,7 @@ public sealed class PersonifyClient : IRoomConnection
         private readonly List<GattDeviceService> _services = [];
         private GattDeviceService? _commandService;
         private GattCharacteristic? _command;
+        private DeviceAccessInformation? _access;
         private readonly Dictionary<Guid, GattCharacteristic> _arrays = [];
         internal override PeerIdentity Peer => new(Device.DeviceId, Device.BluetoothAddress, Device.BluetoothAddressType);
         internal override bool Connected => Device.ConnectionStatus == BluetoothConnectionStatus.Connected;
@@ -714,12 +871,60 @@ public sealed class PersonifyClient : IRoomConnection
             return new(info.Id, pairing.IsPaired, pairing.ProtectionLevel);
         }
 
-        internal override async Task<NativeBond?> ReadBondAsync(CancellationToken ct)
+        private GattDeviceService CommandService
         {
-            // Une requête ciblée par ID du handle ouvert (jamais de liste, de nom, de cache GATT ou de préférence).
-            var endpoint = await DeviceInformation.CreateFromIdAsync(Device.DeviceId, Array.Empty<string>(),
-                DeviceInformationKind.AssociationEndpoint).AsTask(ct).ConfigureAwait(false);
-            return endpoint is null ? null : BondFrom(endpoint);
+            get
+            {
+                var s = _commandService;
+                // Ce service unique provient exclusivement de la découverte sur Device (endpoint déjà épinglé).
+                // Ni Session ni les handles d'attributs ne sont nécessaires pour en demander l'accès.
+                if (s is null || s.Uuid != Protocol.CommandService)
+                    throw new SecurityException("Le service de commande ne correspond pas au périphérique sélectionné.");
+                return s;
+            }
+        }
+
+        internal override async Task<DeviceAccessStatus> RequestCommandAccessAsync(CancellationToken ct)
+        {
+            var service = CommandService;
+            var grant = await service.RequestAccessAsync().AsTask(ct).ConfigureAwait(false);
+            if (grant == DeviceAccessStatus.Allowed && _access is null)
+            {
+                _access = service.DeviceAccessInformation;
+                _access.AccessChanged += OnAccessChanged;
+                Device.GattServicesChanged += OnServicesChanged;
+            }
+            return grant;
+        }
+
+        private void OnAccessChanged(DeviceAccessInformation sender, DeviceAccessChangedEventArgs args)
+        {
+            if (args.Status != DeviceAccessStatus.Allowed)
+                lock (NativeGate) RevokedAccess ??= args.Status;
+        }
+
+        private void OnServicesChanged(BluetoothLEDevice sender, object args)
+        {
+            // Windows signale aussi cet événement à la déconnexion d'un module sans bond.
+            lock (NativeGate) Ended.TrySetResult(null); // seuls de nouveaux handles pourront ensuite servir
+        }
+
+        internal override DeviceAccessStatus CommandAccess
+        {
+            get
+            {
+                lock (NativeGate) return RevokedAccess ?? _access?.CurrentStatus ?? DeviceAccessStatus.Unspecified;
+            }
+        }
+
+        internal override async Task<DevicePairingResultStatus> PairAsync(CancellationToken ct)
+        {
+            var endpoint = Device.DeviceInformation;
+            if (!string.Equals(endpoint.Id, Device.DeviceId, StringComparison.OrdinalIgnoreCase))
+                throw new SecurityException("L’endpoint d’authentification ne correspond pas à la sélection.");
+            var result = await endpoint.Pairing.PairAsync(DevicePairingProtectionLevel.EncryptionAndAuthentication)
+                .AsTask(ct).ConfigureAwait(false);
+            return result.Status;
         }
 
         internal override async Task<string?> DiscoverAsync(bool protectedReads, CancellationToken ct)
@@ -753,34 +958,53 @@ public sealed class PersonifyClient : IRoomConnection
 
         internal override async Task<bool> PrepareProtectedCommandAsync(CancellationToken ct)
         {
-            if (await OpenServiceAsync(_commandService!, ct).ConfigureAwait(false) is not null) return false;
-            var found = await GetCharacteristicAsync(_commandService!, Protocol.CommandCharacteristic, ct).ConfigureAwait(false);
+            var service = CommandService;
+            if (await OpenServiceAsync(service, ct).ConfigureAwait(false) is { } issue) throw new SecurityException(issue);
+            var found = await GetCharacteristicAsync(service, Protocol.CommandCharacteristic, ct).ConfigureAwait(false);
             if (found.Characteristic is not { } c ||
-                !c.CharacteristicProperties.HasFlag(GattCharacteristicProperties.WriteWithoutResponse)) return false;
+                !c.CharacteristicProperties.HasFlag(GattCharacteristicProperties.WriteWithoutResponse) ||
+                (_command is { } prior && prior.AttributeHandle != c.AttributeHandle)) return false;
             c.ProtectionLevel = GattProtectionLevel.EncryptionAndAuthenticationRequired;
             _command = c;
             return CommandProtected;
         }
 
-        internal override bool CommandProtected => _command is { } c
-            && ConfirmedRoom.AcceptsCommand(c.CharacteristicProperties, c.ProtectionLevel);
+        internal override bool CommandProtected
+        {
+            get
+            {
+                if (_command is not { } c) return false;
+                var service = CommandService;
+                var owner = c.Service;
+                return c.Uuid == Protocol.CommandCharacteristic && c.AttributeHandle != 0
+                    && owner.Uuid == service.Uuid && service.AttributeHandle != 0 && owner.AttributeHandle == service.AttributeHandle
+                    && !string.IsNullOrWhiteSpace(service.DeviceId) && string.Equals(owner.DeviceId, service.DeviceId, StringComparison.OrdinalIgnoreCase)
+                    && ConfirmedRoom.AcceptsCommand(c.CharacteristicProperties, c.ProtectionLevel);
+            }
+        }
 
-        internal override async Task<GattCommunicationStatus> SubmitAsync(byte[] payload, CancellationToken ct)
+        internal override async Task<(GattCommunicationStatus Status, byte? ProtocolError)> SubmitAsync(byte[] payload, CancellationToken ct)
         {
             var operation = _command!.WriteValueWithResultAsync(payload.AsBuffer(), GattWriteOption.WriteWithoutResponse);
-            return (await operation.AsTask(ct).ConfigureAwait(false)).Status;
+            var result = await operation.AsTask(ct).ConfigureAwait(false);
+            return (result.Status, result.ProtocolError);
         }
 
         private void OnConnectionStatusChanged(BluetoothLEDevice sender, object args)
         {
             if (sender.ConnectionStatus == BluetoothConnectionStatus.Disconnected)
-                Ended.TrySetResult(null);
+                lock (NativeGate) Ended.TrySetResult(null);
         }
 
         public override void Dispose()
         {
             Ended.TrySetResult(null);
             Device.ConnectionStatusChanged -= OnConnectionStatusChanged;
+            if (_access is not null)
+            {
+                _access.AccessChanged -= OnAccessChanged;
+                Device.GattServicesChanged -= OnServicesChanged;
+            }
             foreach (var service in _services)
             {
                 try { service.Dispose(); } catch { /* au mieux */ }

@@ -98,6 +98,7 @@ public sealed class MainViewModel : ObservableObject
 
     public bool ShowBanner => _status.State is LinkState.WaitingRetry or LinkState.Blocked or LinkState.ReadOnly;
     public bool CanRetry => _status.State == LinkState.WaitingRetry;
+    public bool CanAuthenticate => IsConnected && _status.CanAuthenticate;
     public string BannerText => _status.Message;
     public string ConnectButtonText => IsRunning ? "Libérer" : "Connecter";
     public string ConnectButtonToolTip => IsRunning
@@ -216,6 +217,8 @@ public sealed class MainViewModel : ObservableObject
     }
 
     public void RetryNow() => _client?.RetryNow();
+    public Task AuthenticateAsync() => CanAuthenticate && _client is { } client
+        ? client.AuthenticateAsync() : Task.CompletedTask;
 
     public void StepTemperature(int direction)
     {
@@ -267,7 +270,7 @@ public sealed class MainViewModel : ObservableObject
         else
             _countdown.Stop();
         OnPropertiesChanged(nameof(State), nameof(IsConnected), nameof(CanWrite), nameof(IsRunning), nameof(StatusText), nameof(StatusBrush),
-            nameof(ShowBanner), nameof(CanRetry), nameof(BannerText), nameof(IsBusy), nameof(ConnectButtonText), nameof(ConnectButtonToolTip),
+            nameof(ShowBanner), nameof(CanRetry), nameof(CanAuthenticate), nameof(BannerText), nameof(IsBusy), nameof(ConnectButtonText), nameof(ConnectButtonToolTip),
             nameof(CanDecreaseTemperature), nameof(CanIncreaseTemperature));
     }
 

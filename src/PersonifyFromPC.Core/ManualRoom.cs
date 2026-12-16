@@ -42,16 +42,23 @@ internal sealed record NativeBond(string EndpointId, bool Paired, DevicePairingP
 internal abstract class GattLink(CancellationToken lifetime) : IDisposable
 {
     internal CancellationToken Lifetime { get; } = lifetime;
+    internal readonly object NativeGate = new();
+    internal DeviceAccessStatus? RevokedAccess;
     internal TaskCompletionSource<string?> Ended { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal volatile bool Writable;
+    internal int WriteEpoch;
+    internal bool AuthenticationRequested;
+    internal bool PairingAttempted;
     internal abstract PeerIdentity Peer { get; }
     internal abstract bool Connected { get; }
     internal abstract NativeBond CurrentBond { get; }
-    internal abstract Task<NativeBond?> ReadBondAsync(CancellationToken ct);
+    internal abstract Task<DeviceAccessStatus> RequestCommandAccessAsync(CancellationToken ct);
+    internal abstract DeviceAccessStatus CommandAccess { get; }
+    internal abstract Task<DevicePairingResultStatus> PairAsync(CancellationToken ct);
     internal abstract Task<string?> DiscoverAsync(bool protectedReads, CancellationToken ct);
     internal abstract Task<byte[]?> ReadArrayAsync(Guid uuid, CancellationToken ct);
     internal abstract Task<bool> PrepareProtectedCommandAsync(CancellationToken ct);
     internal abstract bool CommandProtected { get; }
-    internal abstract Task<GattCommunicationStatus> SubmitAsync(byte[] payload, CancellationToken ct);
+    internal abstract Task<(GattCommunicationStatus Status, byte? ProtocolError)> SubmitAsync(byte[] payload, CancellationToken ct);
     public abstract void Dispose();
 }

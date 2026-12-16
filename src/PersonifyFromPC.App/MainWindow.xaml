@@ -186,6 +186,11 @@
                         <Button Content="Réessayer" Style="{StaticResource GhostButton}" Click="OnRetryNow"
                                 Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibility}}" />
                     </InlineUIContainer>
+                    <InlineUIContainer>
+                        <Button Content="Authentifier" Style="{StaticResource GhostButton}" Click="OnAuthenticate"
+                                ToolTip="Ouvrir la procédure Windows pour le module sélectionné"
+                                Visibility="{Binding CanAuthenticate, Converter={StaticResource BoolToVisibility}}" />
+                    </InlineUIContainer>
                 </TextBlock>
             </Border>
             <TextBlock Text="{Binding Notice}" FontSize="12" Foreground="#B91C1C" TextWrapping="Wrap" Margin="0,0,0,10"
