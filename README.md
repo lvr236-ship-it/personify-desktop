@@ -1,23 +1,23 @@
-# PersonifyFromPC 1.4.0
+# PersonifyFromPC 1.4.1
 
 Piloter la lumière, le store et la consigne de température d’un module **my Personify** depuis Windows 10 (2004 ou plus récent) ou Windows 11.
 
 ## Choisir une salle
 
-1. **Avant utilisation**, le module de la salle doit déjà être associé à ce PC dans Windows, avec **chiffrement et authentification**. Vérifier avec l’exploitant que son libellé Windows désigne bien cette salle. L’application n’effectue pas l’appairage.
-2. Ouvrir Personify. Dans **Choisir une pièce**, cliquer une seule fois sur le nom de la salle. L’adresse de l’association est affichée pour information : **rien à recopier**. L’étoile classe une salle en favori sans la sélectionner. Aucune salle n’est connectée par défaut, même après un redémarrage.
-3. Attendre **Connecté**, puis utiliser les commandes. **Libérer** coupe la liaison et arrête les tentatives. Pour reprendre ou changer de salle, choisir à nouveau une ligne du menu.
+1. Ouvrir **Choisir une pièce**. Le menu écoute les annonces Personify et présente les salles entendues depuis son ouverture, avec leur nom et leur signal en dBm. Un nom reçu plus tard ou un nouveau signal met la ligne à jour. **Aucune association, aucun cache Windows et aucune saisie d’adresse ne sont nécessaires pour voir les salles.** Fermer le menu (Échap ou clic à l’extérieur) arrête la découverte et efface cette liste.
+2. **Cliquer une fois sur la salle voulue**. Ce clic vérifie séparément son association Windows ; si elle est admissible, la connexion démarre sans seconde confirmation. Attendre **Connecté** avant d’utiliser les commandes. Si la vérification échoue, le menu reste ouvert, indique pourquoi et ne change pas la connexion en cours.
+3. Pour changer de salle, rouvrir le menu et cliquer sur la nouvelle salle. **Libérer** coupe la liaison et arrête les tentatives. Rien n’est sélectionné au démarrage. L’étoile ne connecte pas : elle classe la salle parmi les favoris lorsqu’elle est détectée. Seule cette action mémorise une préférence, pas le signal ni le nom annoncé.
 
-Le menu présente des **associations Windows**, pas des appareils à proximité : une salle répertoriée peut être hors de portée. Si aucune salle ne convient, **ne pas en choisir une autre**. Faire vérifier l’association et le nom de salle par l’exploitant, puis fermer et rouvrir le menu.
+Une ligne signifie **« annonce reçue »**, pas **« commande autorisée »**. Le menu n’interroge pas les services GATT des salles détectées et ne présente ni ne journalise leurs identifiants radio. Un signal plus fort n’est pas une preuve d’identité ou de position. Une salle sans nom lisible reste visible ; si plusieurs salles ont des noms indistinguables, le signal ne sert pas à les départager.
 
 ## Ce qui autorise la connexion
 
-- Le menu utilise le **nom et l’identifiant d’endpoint** de l’association BLE Windows et son adresse complète. Le cache système doit déjà répertorier un exemplaire du service Personify attendu pour cet endpoint. Ce contrôle identifie le type de module ; il ne remplace pas l’authentification.
-- La liste exclut les associations insuffisamment protégées, les identifiants/adresses en double et les noms vides ou ambigus. Les noms sont normalisés (Unicode, espaces, casse pour la comparaison) ; seuls les libellés lisibles de 80 caractères au plus, en alphabet latin avec chiffres ou ponctuation courante, sont présentés. Les favoris et les anciennes préférences ne fournissent **ni nom, ni cible, ni autorisation**.
+- Pour la **connexion seulement**, le module doit déjà être associé à ce PC avec **chiffrement et authentification** ; l’application n’effectue pas l’appairage. L’inventaire Windows doit identifier un endpoint unique dont le cache contient exactement un service Personify attendu. Les associations insuffisamment protégées et les identités ou libellés ambigus sont écartés.
+- Au clic, l’adresse de la ligne doit correspondre exactement à celle d’un seul endpoint de cet inventaire et le nom annoncé doit concorder avec son libellé Windows (Unicode et espaces normalisés, casse ignorée). Un nom absent, modifié pendant la vérification ou indistinguable de celui d’une autre ligne, ou une adresse partagée par plusieurs lignes, empêche la sélection. Aucun rapprochement par nom seul, par signal ou par favori. Un inventaire vide ou indisponible ne retire pas les salles de l’affichage.
 - Le clic fixe en mémoire **cet endpoint, cette adresse et ce libellé**. Avant la connexion, chaque reconnexion et chaque commande, le client relit l’inventaire. Il ouvre uniquement l’ID sélectionné et contrôle l’ID, l’adresse et l’association de l’appareil effectivement ouvert. Un changement d’identité, une ambiguïté ou une protection insuffisante bloque l’opération, sans rechercher de remplaçant.
 - Les services/caractéristiques attendus doivent être uniques. Les lectures d’état et le canal de commande exigent toujours le chiffrement **et** l’authentification GATT. Aucune tentative en clair ; le protocole et le mode d’écriture sans réponse sont inchangés.
 
-**Limites.** Windows authentifie le module, pas sa position dans le bâtiment : il ne peut pas détecter une salle mal nommée ou un module déplacé. Un cache de services incomplet, une adresse renouvelée ou un pilote qui ne rapporte pas la protection requise empêchent la sélection ou la connexion. L’application n’essaie pas de compenser ces cas par un scan radio.
+**Limites.** Windows authentifie le module, pas sa position dans le bâtiment : il ne peut pas détecter une salle mal nommée ou un module déplacé. Une ligne reste affichée jusqu’à la fermeture du menu, même si le module cesse d’émettre. Un cache de services incomplet, une adresse renouvelée ou un pilote qui ne rapporte pas la protection requise peuvent empêcher la connexion, sans affecter l’affichage des annonces. En cas de doute sur le nom ou l’association, faire vérifier la salle par l’exploitant.
 
 ## Commandes et états
 
@@ -45,4 +45,4 @@ dotnet build PersonifyFromPC.slnx -c Release
 dotnet test tests/PersonifyFromPC.Tests -c Release
 ```
 
-Les tests de sélection, de refus et de protocole utilisent des données en mémoire, sans appareil Bluetooth. Pour les quatre éditions Windows (**x64 / ARM64**, **autonome / légère**) et leurs prérequis, voir [Publication Windows](docs/PUBLICATION.md). Les éditions légères requièrent le **Desktop Runtime .NET 10** de leur architecture.
+Les tests du menu injectent des annonces fictives et un inventaire en mémoire (vide, en erreur ou approuvé) ; aucun scanner ni client radio n’est lancé. Les tests de refus et de protocole restent indépendants de tout appareil. Pour les quatre éditions Windows (**x64 / ARM64**, **autonome / légère**) et leurs prérequis, voir [Publication Windows](docs/PUBLICATION.md). Les éditions légères requièrent le **Desktop Runtime .NET 10** de leur architecture.

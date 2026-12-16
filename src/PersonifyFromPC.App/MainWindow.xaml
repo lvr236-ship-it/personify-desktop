@@ -8,7 +8,7 @@
         Background="{StaticResource Background}"
         FontFamily="Segoe UI Variable Text, Segoe UI"
         Icon="Assets/app.ico"
-        Loaded="OnLoaded" Closing="OnClosing">
+        Loaded="OnLoaded" Closing="OnClosing" PreviewKeyDown="OnMenuKeyDown">
 
     <!-- Pas de barre de titre Windows : l'en-tête de l'appli sert de zone de déplacement. -->
     <WindowChrome.WindowChrome>
@@ -30,9 +30,9 @@
                 </Button>
                 <Button Grid.Column="1" Style="{StaticResource RowButton}" Click="OnSelectRoom" Tag="{Binding}">
                     <StackPanel VerticalAlignment="Center">
-                        <TextBlock x:Name="RowName" Text="{Binding Name}" FontSize="13.5" Foreground="{StaticResource Ink}"
+                        <TextBlock Text="{Binding Name}" FontSize="13.5" Foreground="{StaticResource Ink}"
                                    TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding Address}" Style="{StaticResource Small}" />
+                        <TextBlock Text="{Binding Rssi, StringFormat='Signal : {0} dBm'}" Style="{StaticResource Small}" />
                     </StackPanel>
                 </Button>
             </Grid>
@@ -40,9 +40,6 @@
                 <DataTrigger Binding="{Binding IsFavorite}" Value="True">
                     <Setter TargetName="Star" Property="Fill" Value="{StaticResource Ink}" />
                     <Setter TargetName="Star" Property="Stroke" Value="{StaticResource Ink}" />
-                </DataTrigger>
-                <DataTrigger Binding="{Binding IsCurrent}" Value="True">
-                    <Setter TargetName="RowName" Property="FontWeight" Value="SemiBold" />
                 </DataTrigger>
             </DataTemplate.Triggers>
         </DataTemplate>
@@ -100,21 +97,24 @@
             <Popup x:Name="RoomPopup" PlacementTarget="{Binding ElementName=RoomButton}" Placement="Bottom"
                    HorizontalOffset="-8" VerticalOffset="2" StaysOpen="False" AllowsTransparency="True"
                    PopupAnimation="Fade" IsOpen="{Binding Menu.IsOpen, Mode=TwoWay}">
-                <Border Margin="8" Width="300" Padding="6" Background="{StaticResource Background}"
+                <Border PreviewKeyDown="OnMenuKeyDown" Margin="8" Width="300" Padding="6" Background="{StaticResource Background}"
                         BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="10">
                     <Border.Effect>
                         <DropShadowEffect BlurRadius="18" ShadowDepth="3" Direction="270" Opacity="0.12" />
                     </Border.Effect>
-                    <ScrollViewer MaxHeight="380" VerticalScrollBarVisibility="Auto">
-                        <StackPanel>
-                            <TextBlock Style="{StaticResource SectionHeader}" Text="FAVORIS"
-                                       Visibility="{Binding Menu.HasFavorites, Converter={StaticResource BoolToVisibility}}" />
-                            <ItemsControl ItemsSource="{Binding Menu.Favorites}" ItemTemplate="{StaticResource RoomRowTemplate}" />
-                            <TextBlock Style="{StaticResource SectionHeader}" Text="SALLES ASSOCIÉES À WINDOWS" />
-                            <ItemsControl ItemsSource="{Binding Menu.Rooms}" ItemTemplate="{StaticResource RoomRowTemplate}" />
-                            <TextBlock Style="{StaticResource Small}" Text="{Binding Menu.Hint}" TextWrapping="Wrap" Margin="8,2,8,6" />
-                        </StackPanel>
-                    </ScrollViewer>
+                    <DockPanel>
+                        <TextBlock DockPanel.Dock="Top" Style="{StaticResource Small}" Text="{Binding Menu.Hint}"
+                                   TextWrapping="Wrap" Margin="8,4,8,6" />
+                        <ScrollViewer MaxHeight="380" VerticalScrollBarVisibility="Auto">
+                            <StackPanel>
+                                <TextBlock Style="{StaticResource SectionHeader}" Text="FAVORIS"
+                                           Visibility="{Binding Menu.HasFavorites, Converter={StaticResource BoolToVisibility}}" />
+                                <ItemsControl ItemsSource="{Binding Menu.Favorites}" ItemTemplate="{StaticResource RoomRowTemplate}" />
+                                <TextBlock Style="{StaticResource SectionHeader}" Text="SALLES À PROXIMITÉ" />
+                                <ItemsControl ItemsSource="{Binding Menu.Rooms}" ItemTemplate="{StaticResource RoomRowTemplate}" />
+                            </StackPanel>
+                        </ScrollViewer>
+                    </DockPanel>
                 </Border>
             </Popup>
         </Grid>

@@ -24,7 +24,7 @@ public sealed class MainViewModel : ObservableObject
     {
         _dispatcher = dispatcher;
         _settings = Snapshot.Demo ? DemoData.Settings() : AppSettings.Load();
-        Menu = new RoomMenuViewModel(_settings, () => _selected?.EndpointId);
+        Menu = new RoomMenuViewModel(_settings, dispatcher);
 
         Light = new ControlChannel(Protocol.Light, TimeSpan.FromMilliseconds(250), SendAsync, SendAutoAsync);
         Blind = new ControlChannel(Protocol.Blind, TimeSpan.FromMilliseconds(250), SendAsync);
@@ -51,7 +51,7 @@ public sealed class MainViewModel : ObservableObject
 
     public bool HasModule => _selected is not null || Snapshot.Demo;
     public string RoomName => _selected?.Name ?? (Snapshot.Demo ? "Bureau 1" : "Choisir une pièce");
-    public string RoomHint => _selected is { } r ? $"{r.Name} · {Protocol.FormatAddress(r.Address)}\nChanger de pièce" : "Choisir une pièce";
+    public string RoomHint => _selected is not null ? "Changer de pièce" : "Choisir une pièce";
 
     // --- Connexion ---------------------------------------------------------------------------
 
@@ -86,7 +86,7 @@ public sealed class MainViewModel : ObservableObject
     public string ConnectButtonText => IsRunning ? "Libérer" : "Choisir";
     public string ConnectButtonToolTip => IsRunning
         ? "Couper la connexion pour laisser le téléphone se connecter au module"
-        : "Afficher les salles associées à ce PC";
+        : "Afficher les salles Personify à proximité";
 
     public string Notice
     {
@@ -159,7 +159,6 @@ public sealed class MainViewModel : ObservableObject
         if (Snapshot.Demo || _client is not null)
             return;
         _selected = room;
-        Log.Info($"Pièce choisie : {room.Name} ({Protocol.FormatAddress(room.Address)})");
         Notice = "";
         OnPropertiesChanged(nameof(HasModule), nameof(RoomName), nameof(RoomHint));
         Connect(room);

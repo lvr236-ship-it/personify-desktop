@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Threading;
 using PersonifyFromPC.Core;
@@ -34,14 +35,14 @@ public partial class MainWindow : Window
         if (Snapshot.Demo)
             _vm.ShowDemo();
         else
-            Dispatcher.BeginInvoke(() => _vm.Menu.IsOpen = true, DispatcherPriority.ApplicationIdle);
+            Dispatcher.BeginInvoke(() => { if (!_closingDone) _vm.Menu.IsOpen = true; }, DispatcherPriority.ApplicationIdle);
 
         if (Snapshot.Folder is not null)
         {
             // Mode capture (développement) : écran principal, puis menu des pièces ouvert.
             Snapshot.Schedule(this, "main", 12);
             var open = new DispatcherTimer { Interval = TimeSpan.FromSeconds(13) };
-            open.Tick += (_, _) => { open.Stop(); _vm.Menu.IsOpen = true; };
+            open.Tick += (_, _) => { open.Stop(); if (!_closingDone) _vm.Menu.IsOpen = true; };
             open.Start();
             Snapshot.Schedule(RoomPopup.Child as FrameworkElement, null, "menu", 18);
         }
@@ -70,11 +71,20 @@ public partial class MainWindow : Window
     private void OnOpenMenu(object sender, RoutedEventArgs e) =>
         _vm.Menu.IsOpen = true;
 
+    private void OnMenuKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && _vm.Menu.IsOpen)
+        {
+            _vm.Menu.IsOpen = false;
+            e.Handled = true;
+        }
+    }
+
     private async void OnSelectRoom(object sender, RoutedEventArgs e)
     {
-        if (_vm.Menu.IsOpen && (sender as FrameworkElement)?.Tag is RoomRow { Target: { } target } row
-            && (_vm.Menu.Favorites.Contains(row) || _vm.Menu.Rooms.Contains(row)))
-            await ChooseAsync(target);
+        if (_closingDone || !IsEnabled || (sender as FrameworkElement)?.Tag is not RoomRow row)
+            return;
+        await _vm.Menu.SelectOnClickAsync(row, ChooseAsync);
     }
 
     private async Task ChooseAsync(ConfirmedRoom? room)
