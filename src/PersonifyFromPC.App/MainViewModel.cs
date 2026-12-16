@@ -16,6 +16,7 @@ public sealed class MainViewModel : ObservableObject
     private readonly DispatcherTimer _countdown;
     private readonly DispatcherTimer _noticeTimer;
     private PersonifyClient? _client;
+    private ConfirmedRoom? _selected;
     private LinkStatus _status = new(LinkState.Stopped, "Aucun module choisi");
     private string _notice = "";
 
@@ -23,7 +24,7 @@ public sealed class MainViewModel : ObservableObject
     {
         _dispatcher = dispatcher;
         _settings = Snapshot.Demo ? DemoData.Settings() : AppSettings.Load();
-        Menu = new RoomMenuViewModel(_settings, () => _settings.LastAddress);
+        Menu = new RoomMenuViewModel(_settings, () => _selected?.EndpointId);
 
         Light = new ControlChannel(Protocol.Light, TimeSpan.FromMilliseconds(250), SendAsync, SendAutoAsync);
         Blind = new ControlChannel(Protocol.Blind, TimeSpan.FromMilliseconds(250), SendAsync);
@@ -48,12 +49,9 @@ public sealed class MainViewModel : ObservableObject
 
     // --- Pièce -------------------------------------------------------------------------------
 
-    public bool HasModule => Protocol.TryParseAddress(_settings.LastAddress, out _);
-    public SavedRoom? LastRoom => HasModule ? new SavedRoom
-    {
-        Address = _settings.LastAddress!, AddressType = _settings.LastAddressType, Name = _settings.LastName,
-    } : null;
-    public string RoomName => HasModule ? (string.IsNullOrWhiteSpace(_settings.LastName) ? "Module sans nom" : _settings.LastName!) : "Choisir une pièce";
+    public bool HasModule => _selected is not null || Snapshot.Demo;
+    public string RoomName => _selected?.Name ?? (Snapshot.Demo ? "Bureau 1" : "Choisir une pièce");
+    public string RoomHint => _selected is { } r ? $"{r.Name} · {Protocol.FormatAddress(r.Address)}\nChanger de pièce" : "Choisir une pièce";
 
     // --- Connexion ---------------------------------------------------------------------------
 
@@ -85,10 +83,10 @@ public sealed class MainViewModel : ObservableObject
     public bool ShowBanner => _status.State is LinkState.WaitingRetry or LinkState.Blocked;
     public bool CanRetry => _status.State == LinkState.WaitingRetry;
     public string BannerText => _status.Message;
-    public string ConnectButtonText => IsRunning ? "Libérer" : "Connecter";
+    public string ConnectButtonText => IsRunning ? "Libérer" : "Choisir";
     public string ConnectButtonToolTip => IsRunning
         ? "Couper la connexion pour laisser le téléphone se connecter au module"
-        : "Se connecter au module";
+        : "Afficher les salles associées à ce PC";
 
     public string Notice
     {
@@ -156,26 +154,15 @@ public sealed class MainViewModel : ObservableObject
 
     // --- Actions -----------------------------------------------------------------------------
 
-    public void ConfirmRoom(SavedRoom room, string physicalId)
+    public void SelectRoom(ConfirmedRoom room)
     {
         if (Snapshot.Demo || _client is not null)
             return;
-        var confirmed = ConfirmedRoom.Confirm(room.Address, physicalId);
-        if (confirmed is null)
-        {
-            ShowNoticeMessage("Salle non confirmée : adresse absente, invalide ou différente. Aucune connexion.");
-            return;
-        }
-
-        _settings.LastAddress = Protocol.FormatAddress(confirmed.Address);
-        _settings.LastAddressType = room.AddressType;
-        _settings.LastName = room.Name;
-        _settings.Save();
-        Log.Info($"Pièce choisie : {room.Name} ({room.Address})");
-
+        _selected = room;
+        Log.Info($"Pièce choisie : {room.Name} ({Protocol.FormatAddress(room.Address)})");
         Notice = "";
-        OnPropertiesChanged(nameof(HasModule), nameof(RoomName));
-        Connect(confirmed);
+        OnPropertiesChanged(nameof(HasModule), nameof(RoomName), nameof(RoomHint));
+        Connect(room);
     }
 
     public void RetryNow() => _client?.RetryNow();
@@ -203,6 +190,7 @@ public sealed class MainViewModel : ObservableObject
         client.StatusChanged += (_, status) => _dispatcher.BeginInvoke(() => ApplyStatus(client, status));
         client.StateUpdated += (_, state) => _dispatcher.BeginInvoke(() => ApplyState(client, state));
         _client = client;
+        ApplyStatus(client, new LinkStatus(LinkState.Connecting, "Connexion au module…"));
         client.Start();
     }
 
@@ -210,6 +198,8 @@ public sealed class MainViewModel : ObservableObject
     {
         var client = _client;
         _client = null;
+        _selected = null;
+        OnPropertiesChanged(nameof(HasModule), nameof(RoomName), nameof(RoomHint));
         Light.Reset();
         Blind.Reset();
         Temperature.Reset();

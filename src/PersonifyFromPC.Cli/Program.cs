@@ -3,7 +3,8 @@ using PersonifyFromPC.Core;
 
 // Outil de diagnostic en ligne de commande (lecture seule) :
 //   personify-cli scan [secondes]     liste les modules Personify à portée
-//   personify-cli read <adresse>      se connecte et affiche l'état + les tableaux bruts
+//   personify-cli rooms              liste l'inventaire Windows vérifié
+//   personify-cli read [id-Windows]   choix explicite, puis lecture de l'état
 
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 var command = args.FirstOrDefault()?.ToLowerInvariant();
@@ -12,12 +13,49 @@ switch (command)
 {
     case "scan":
         return await ScanAsync(args.Length > 1 && int.TryParse(args[1], out var s) ? s : 10);
-    case "read" when args.Length > 1:
-        return await ReadAsync(args[1]);
+    case "rooms" when args.Length == 1:
+    case "read" when args.Length <= 2:
+        try
+        {
+            var rooms = await RoomInventory.ListAsync();
+            if (rooms.Count == 0)
+            {
+                Console.Error.WriteLine("Aucune salle vérifiable dans les associations Windows de ce PC.");
+                return 2;
+            }
+            if (args.Length == 1)
+            {
+                for (int i = 0; i < rooms.Count; i++)
+                    Console.WriteLine($"{i + 1}. {rooms[i].Name} · {Protocol.FormatAddress(rooms[i].Address)}\n   ID Windows : {rooms[i].EndpointId}");
+                if (command == "rooms")
+                    return 0;
+                if (Console.IsInputRedirected)
+                {
+                    Console.Error.WriteLine("Indique l’ID Windows exact de la salle en argument de read.");
+                    return 1;
+                }
+                Console.Write("Numéro de la salle à lire (Entrée pour annuler) : ");
+                if (!int.TryParse(Console.ReadLine(), out int n) || n < 1 || n > rooms.Count)
+                    return 1;
+                return await ReadAsync(rooms[n - 1]);
+            }
+            var room = rooms.SingleOrDefault(r => string.Equals(r.EndpointId, args[1], StringComparison.OrdinalIgnoreCase));
+            if (room is not null)
+                return await ReadAsync(room);
+            Console.Error.WriteLine("ID Windows absent de l’inventaire vérifié. Utilise rooms ; une adresse radio ne suffit pas.");
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.Message);
+            return 3;
+        }
     default:
         Console.WriteLine("Usage :");
         Console.WriteLine("  personify-cli scan [secondes]   liste les modules à portée (nom de pièce, adresse, RSSI)");
-        Console.WriteLine("  personify-cli read <adresse>    demande une confirmation physique puis lit l'état du module");
+        Console.WriteLine("  personify-cli rooms             liste les salles associées et authentifiées de ce PC");
+        Console.WriteLine("  personify-cli read              choisir une salle dans la liste pour lire son état");
+        Console.WriteLine("  personify-cli read \"<ID Windows>\"   lire la salle indiquée par son ID exact (commande rooms)");
         return 1;
 }
 
@@ -43,27 +81,8 @@ static async Task<int> ScanAsync(int seconds)
     }
 }
 
-static async Task<int> ReadAsync(string addressText)
+static async Task<int> ReadAsync(ConfirmedRoom room)
 {
-    if (!Protocol.TryParseAddress(addressText, out _))
-    {
-        Console.Error.WriteLine("Adresse invalide.");
-        return 1;
-    }
-
-    if (Console.IsInputRedirected)
-    {
-        Console.Error.WriteLine("Confirmation interactive de la salle requise. Aucune connexion.");
-        return 1;
-    }
-    Console.Write("Saisis l’adresse BLE complète de la salle depuis son étiquette ou l’inventaire autorisé, jamais depuis le scan : ");
-    var room = ConfirmedRoom.Confirm(addressText, Console.ReadLine());
-    if (room is null)
-    {
-        Console.Error.WriteLine("Salle non confirmée. Aucune connexion.");
-        return 1;
-    }
-
     Log.Echo = Console.WriteLine;
     await using var client = new PersonifyClient(room);
     var done = new TaskCompletionSource<ModuleState>(TaskCreationOptions.RunContinuationsAsynchronously);

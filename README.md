@@ -1,71 +1,48 @@
-# PersonifyFromPC
+# PersonifyFromPC 1.4.0
 
-Petite appli Windows qui pilote un module de pièce Bluetooth Low Energy Distech Controls / Acuity Brands **« my Personify »** depuis le PC plutôt que depuis le téléphone : **lumière, store et température sur un seul écran**.
+Piloter la lumière, le store et la consigne de température d’un module **my Personify** depuis Windows 10 (2004 ou plus récent) ou Windows 11.
 
-<img src="docs/screenshot.png" width="300" alt="Écran principal"> <img src="docs/menu.png" width="260" alt="Menu des pièces">
+## Choisir une salle
 
-- Interface minimaliste sans barre de titre Windows : l'en-tête sert à déplacer la fenêtre.
-- Menu déroulant des pièces (clic sur le nom de la pièce) : favoris en tête, grisés s'ils ne sont pas détectés, puis modules à proximité avec la force du signal.
-- Mémorise la dernière pièce choisie, mais jamais son autorisation : au relancement, l’application reste déconnectée.
-- Lumière et store par curseurs (plus les raccourcis *Éteindre / 100 %* et *Monter / Descendre*), température par − / + au pas de 0,5 °C.
-- Reconnexion automatique (backoff de 2 s à 30 s) quand le module est occupé ou que la liaison tombe.
-- Bouton **Libérer** : coupe la connexion BLE pour laisser le téléphone reprendre la main.
+1. **Avant utilisation**, le module de la salle doit déjà être associé à ce PC dans Windows, avec **chiffrement et authentification**. Vérifier avec l’exploitant que son libellé Windows désigne bien cette salle. L’application n’effectue pas l’appairage.
+2. Ouvrir Personify. Dans **Choisir une pièce**, cliquer une seule fois sur le nom de la salle. L’adresse de l’association est affichée pour information : **rien à recopier**. L’étoile classe une salle en favori sans la sélectionner. Aucune salle n’est connectée par défaut, même après un redémarrage.
+3. Attendre **Connecté**, puis utiliser les commandes. **Libérer** coupe la liaison et arrête les tentatives. Pour reprendre ou changer de salle, choisir à nouveau une ligne du menu.
 
-Le cahier des charges complet (cartographie GATT, protocole, limites) est dans [docs/CAHIER_DES_CHARGES.md](docs/CAHIER_DES_CHARGES.md).
+Le menu présente des **associations Windows**, pas des appareils à proximité : une salle répertoriée peut être hors de portée. Si aucune salle ne convient, **ne pas en choisir une autre**. Faire vérifier l’association et le nom de salle par l’exploitant, puis fermer et rouvrir le menu.
 
-## Utilisation
+## Ce qui autorise la connexion
 
-1. Sur l’étiquette de l’équipement autorisé ou dans l’inventaire de l’exploitant, relever **l’adresse BLE complète de la salle** (six octets). Si elle n’est pas disponible, s’arrêter. Le nom annoncé, les barres de signal et le résultat d’un scan ne prouvent pas l’identité du module.
-2. Ouvrir l’application (Windows 10 2004+ / Windows 11). Choisir une pièce dans le menu, un favori ou **Connecter** pour la dernière pièce. Saisir l’adresse relevée indépendamment ; le champ est vide et une différence interdit la connexion. L’étoile ne donne aucun droit.
-3. Une fois connecté, régler lumière, store ou température. Les valeurs sont relues toutes les 3 s. Une perte de liaison ne permet de retenter que **la même adresse confirmée**, après nouvelle vérification de l’association Windows. **Libérer**, quitter ou choisir une autre pièce met fin à l’accord ; la prochaine connexion nécessite une nouvelle saisie.
+- Le menu utilise le **nom et l’identifiant d’endpoint** de l’association BLE Windows et son adresse complète. Le cache système doit déjà répertorier un exemplaire du service Personify attendu pour cet endpoint. Ce contrôle identifie le type de module ; il ne remplace pas l’authentification.
+- La liste exclut les associations insuffisamment protégées, les identifiants/adresses en double et les noms vides ou ambigus. Les noms sont normalisés (Unicode, espaces, casse pour la comparaison) ; seuls les libellés lisibles de 80 caractères au plus, en alphabet latin avec chiffres ou ponctuation courante, sont présentés. Les favoris et les anciennes préférences ne fournissent **ni nom, ni cible, ni autorisation**.
+- Le clic fixe en mémoire **cet endpoint, cette adresse et ce libellé**. Avant la connexion, chaque reconnexion et chaque commande, le client relit l’inventaire. Il ouvre uniquement l’ID sélectionné et contrôle l’ID, l’adresse et l’association de l’appareil effectivement ouvert. Un changement d’identité, une ambiguïté ou une protection insuffisante bloque l’opération, sans rechercher de remplaçant.
+- Les services/caractéristiques attendus doivent être uniques. Les lectures d’état et le canal de commande exigent toujours le chiffrement **et** l’authentification GATT. Aucune tentative en clair ; le protocole et le mode d’écriture sans réponse sont inchangés.
 
-**Limite de sécurité.** L’adresse seule n’authentifie pas l’équipement. L’app et la CLI exigent une association Windows existante, unique, **chiffrée et authentifiée**. Elles demandent à Windows cette même protection GATT pour les lectures d’état et le canal de commande ; avant chaque écriture, le client revérifie l’association et le niveau exigé sur ce canal. Aucun appairage automatique, essai en clair ou envoi de commande de test. Si l’identité ou la protection requise ne peut être établie (adresse renouvelée, matériel incompatible…), la commande reste bloquée : contacter l’exploitant. La saisie ne certifie pas la provenance de l’adresse et une écriture sans réponse ne prouve pas l’exécution physique de la commande.
+**Limites.** Windows authentifie le module, pas sa position dans le bâtiment : il ne peut pas détecter une salle mal nommée ou un module déplacé. Un cache de services incomplet, une adresse renouvelée ou un pilote qui ne rapporte pas la protection requise empêchent la sélection ou la connexion. L’application n’essaie pas de compenser ces cas par un scan radio.
 
-**Le module n'accepte qu'une connexion à la fois.** Si *my Personify* est ouvert sur un téléphone à proximité, l'appli affiche un bandeau jaune et retente toute seule. L'inverse vaut aussi : cliquer **Libérer** (ou fermer l'appli) pour laisser le téléphone se connecter.
+## Commandes et états
 
-**Mode Auto :** une commande peut être acceptée par le module sans effet physique tant que le mode Auto est actif. Le format BLE est maintenant décodé (cahier des charges §5.3) : il n'y a pas de drapeau séparé, une consigne NaN signifie Auto et toute valeur numérique repasse en manuel. Depuis la v1.2, un bouton **Auto** discret (lumière, température) remet le module en Auto. Bouger le curseur ou toucher − / + repasse en manuel. Une priorité de l'interrupteur mural peut encore s'appliquer.
+Les valeurs sont relues toutes les trois secondes. La température est un écart relatif (pas de 0,5 °C, entre −3 et +3 °C), pas une température absolue. **Auto** rend la main au module pour la lumière ou la température. Une commande envoyée sans réponse ne garantit pas un mouvement physique ; la régulation locale peut garder la priorité.
 
-**Température :** c'est une **consigne relative** (écart par rapport à la normale, ex. +1,5), pas une température absolue. La plage est bornée à ±3 °C par prudence (hypothèse, voir `Protocol.TemperatureSetpoint`).
+Le module n’accepte qu’une connexion à la fois. Si un téléphone l’occupe ou si la liaison tombe, l’application peut retenter **la même salle** avec des délais de 2 à 30 secondes. Un refus de sécurité n’entraîne pas de nouvelle tentative automatique.
 
-## Construire
+## CLI de diagnostic (lecture seule)
 
-Prérequis : [SDK .NET 10](https://dotnet.microsoft.com/download) (sur ce PC, il a été installé pour l'utilisateur dans `%USERPROFILE%\.dotnet` ; l'ajouter au `PATH` si `dotnet` n'est pas trouvé).
+| Commande | Effet |
+|---|---|
+| `personify-cli rooms` | Liste les salles vérifiées, leur nom, leur adresse et leur ID Windows. N’ouvre pas de connexion. |
+| `personify-cli read` | Affiche cette liste ; saisir **une fois** le numéro de la salle. Entrée seule annule, même si une seule salle est proposée. |
+| `personify-cli read "<ID Windows>"` | Lit uniquement l’endpoint indiqué s’il figure dans l’inventaire vérifié du moment. L’adresse seule n’est pas acceptée. |
+| `personify-cli scan [secondes]` | Diagnostic radio d’origine : les annonces et le signal ne sont pas un inventaire de salles et ne donnent aucun droit. |
+
+La CLI ne propose aucune écriture. Le journal de l’application est `%APPDATA%\PersonifyFromPC\log.txt` ; `settings.json` contient des préférences d’affichage, pas un accord de connexion.
+
+## Construire et tester sous Windows
+
+Avec le **SDK .NET 10** :
 
 ```powershell
-.\publish.ps1                     # tests + publish\win-arm64\PersonifyFromPC.exe (Surface / Snapdragon)
-.\publish.ps1 -Runtime win-x64    # PC Intel / AMD
+dotnet build PersonifyFromPC.slnx -c Release
+dotnet test tests/PersonifyFromPC.Tests -c Release
 ```
 
-La [CI GitHub Actions](.github/workflows/build.yml) lance les tests. La publication prévoit **quatre exécutables séparés** : autonome ou léger, chacun en `win-x64` et en `win-arm64`. Les légers exigent le **.NET Desktop Runtime 10 de l’architecture correspondante** ; voir [docs/PUBLICATION.md](docs/PUBLICATION.md) pour les noms des fichiers.
-
-## Organisation du code
-
-| Projet | Rôle |
-|---|---|
-| `src/PersonifyFromPC.Core` | Protocole et logique BLE, sans interface. `Protocol.cs` (UUID, trames de 8 octets, décodage float32), `DeviceScanner.cs` (scan filtré), `PersonifyClient.cs` (connexion, polling, écritures, reconnexion), `AppSettings.cs`, `Log.cs`. |
-| `src/PersonifyFromPC.App` | Interface WPF : `MainWindow` (page unique + menu des pièces), `MainViewModel`, `RoomMenuViewModel` (scan, favoris), `ControlChannel` (regroupement / anti-rebond des écritures), `Themes/Theme.xaml` (couleurs, icônes, styles), `Assets/` (logo, icône). |
-| `src/PersonifyFromPC.Cli` | Diagnostic en lecture seule : `scan [s]` liste les annonces ; `read <adresse>` demande la saisie interactive de l’adresse de source indépendante avant toute connexion. |
-| `tests/PersonifyFromPC.Tests` | Tests hors radio : protocole, préférences, confirmation par salle, niveaux d’association et protection des commandes. |
-
-API Bluetooth natives de Windows (`Windows.Devices.Bluetooth`) via `net10.0-windows10.0.19041.0` ; aucune dépendance externe.
-
-### Ajouter une commande
-
-Chaque valeur est un `ControlPoint` (ID de tableau, offset, caractéristique de lecture, plage) dans `Protocol.cs`. L'offset est la position en octets du float32 dans le tableau lu : pour exposer une nouvelle valeur, repérer son offset dans les tableaux bruts (`personify-cli read`), la déclarer, puis ajouter une carte dans `MainWindow.xaml`.
-
-## Dépannage
-
-- **Journal** : `%APPDATA%\PersonifyFromPC\log.txt` (étapes de connexion, chaque écriture avec sa trame hexadécimale). Préférences (pièce courante, favoris) : `settings.json` dans le même dossier.
-- **« Le module est déjà utilisé par un autre programme sur ce PC »** : un autre processus local (ex. l'ancien prototype Python/bleak) tient le service GATT en exclusivité. Le fermer ; la reconnexion suit automatiquement.
-- **« Module injoignable »** : téléphone connecté, ou module hors de portée.
-- Option développeur : `PersonifyFromPC.exe --snapshot <dossier>` enregistre un rendu PNG de l'écran principal et du menu des pièces quelques secondes après l'ouverture. Avec `--demo` en plus, l'appli affiche des pièces fictives sans toucher au Bluetooth (c'est ainsi que sont faites les captures de ce README).
-
-## Notes d'implémentation (constats de terrain)
-
-- Sous Windows, il faut ouvrir explicitement le service GATT (`OpenAsync(SharedReadAndWrite)`) avant de lire ses caractéristiques ; un `SharingViolation` signifie qu'un autre processus local le tient.
-- Pour chaque tentative, le client résout l’adresse confirmée dans les associations Windows. Un changement d’adresse ne déclenche jamais une recherche de remplaçant par nom ou signal.
-- Le client ne demande pas à Windows de maintenir une reconnexion indéfinie : après une perte de liaison, sa boucle vérifie de nouveau la cible avant de reprendre.
-
-## Hors v1 / pistes
-
-Mode Auto du store, contrôle par sous-groupe (service `00010000`), ventilation / CVC / CO2 / scènes. Voir la section 9 du cahier des charges.
+Les tests de sélection, de refus et de protocole utilisent des données en mémoire, sans appareil Bluetooth. Pour les quatre éditions Windows (**x64 / ARM64**, **autonome / légère**) et leurs prérequis, voir [Publication Windows](docs/PUBLICATION.md). Les éditions légères requièrent le **Desktop Runtime .NET 10** de leur architecture.

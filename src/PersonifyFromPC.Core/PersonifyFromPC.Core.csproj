@@ -2,4 +2,7 @@
   <PropertyGroup>
     <RootNamespace>PersonifyFromPC.Core</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="PersonifyFromPC.Tests" />
+  </ItemGroup>
 </Project>

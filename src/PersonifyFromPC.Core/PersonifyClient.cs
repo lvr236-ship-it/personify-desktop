@@ -2,7 +2,6 @@ using System.Runtime.InteropServices.WindowsRuntime;
 using System.Security;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
-using Windows.Devices.Enumeration;
 using Windows.Devices.Radios;
 
 namespace PersonifyFromPC.Core;
@@ -43,7 +42,6 @@ public sealed class PersonifyClient : IAsyncDisposable
         "Module injoignable. Il n'accepte qu'une connexion à la fois : si l'app my Personify est ouverte sur un téléphone à proximité, ferme-la. Nouvelle tentative automatique.";
 
     private readonly ConfirmedRoom _room;
-    private string? _endpointId;
     private readonly SemaphoreSlim _gattLock = new(1, 1);
     private readonly object _signalGate = new();
 
@@ -161,8 +159,8 @@ public sealed class PersonifyClient : IAsyncDisposable
                 return new WriteOutcome(false, "Connexion libérée ou perdue.");
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, link.Lifetime);
             ct = lifetime.Token;
-            var endpoint = await ResolvePairedEndpointAsync(ct).ConfigureAwait(false);
-            RequireSameDevice(link.Device, endpoint);
+            await RoomInventory.RevalidateAsync(_room, ct).ConfigureAwait(false);
+            RequireSameDevice(link.Device);
             RequireProtectedCommand(link.Command);
             if (!CanUse(link))
                 return new WriteOutcome(false, "Connexion libérée ou perdue.");
@@ -275,13 +273,13 @@ public sealed class PersonifyClient : IAsyncDisposable
             if (radio is not null && radio.State != RadioState.On)
                 return "Le Bluetooth du PC est désactivé. Active-le dans les paramètres Windows.";
 
-            var endpoint = await ResolvePairedEndpointAsync(ct).ConfigureAwait(false);
-            var device = await BluetoothLEDevice.FromIdAsync(endpoint.Id).AsTask(ct).ConfigureAwait(false);
+            await RoomInventory.RevalidateAsync(_room, ct).ConfigureAwait(false);
+            var device = await BluetoothLEDevice.FromIdAsync(_room.EndpointId).AsTask(ct).ConfigureAwait(false);
             if (device is null)
                 return "Module introuvable (hors de portée ?). Nouvelle tentative automatique.";
 
             var link = pending = new Link(device, ct);
-            RequireSameDevice(device, endpoint);
+            RequireSameDevice(device);
 
             var commandService = await GetServiceAsync(device, Protocol.CommandService, ct).ConfigureAwait(false);
             if (commandService.Error is not null)
@@ -312,7 +310,7 @@ public sealed class PersonifyClient : IAsyncDisposable
                 return BusyHint;
 
             ct.ThrowIfCancellationRequested();
-            Log.Info($"Connecté à {Protocol.FormatAddress(Address)} ({device.Name})");
+            Log.Info($"Connecté à {Protocol.FormatAddress(Address)} ({_room.Name})");
             _link = link; // Ne rendre la liaison accessible aux commandes qu'après toutes les vérifications.
             pending = null;
             return null;
@@ -336,43 +334,12 @@ public sealed class PersonifyClient : IAsyncDisposable
         }
     }
 
-    private const string AddressProperty = "System.Devices.Aep.DeviceAddress";
-
-    private async Task<DeviceInformation> ResolvePairedEndpointAsync(CancellationToken ct)
-    {
-        // Interroger l'inventaire Windows des associations, jamais un homonyme ou une adresse de repli.
-        try
-        {
-            var endpoints = await DeviceInformation.FindAllAsync(BluetoothLEDevice.GetDeviceSelectorFromPairingState(true),
-                new[] { AddressProperty }, DeviceInformationKind.AssociationEndpoint).AsTask(ct).ConfigureAwait(false);
-            var matches = endpoints.Where(e => e.Properties.TryGetValue(AddressProperty, out var value)
-                && Protocol.TryParseAddress(value as string, out var address) && address == Address).Take(2).ToList();
-            if (matches.Count == 1 && _room.AcceptsPeer(Address, matches[0].Pairing.IsPaired, matches[0].Pairing.ProtectionLevel))
-            {
-                var match = matches[0];
-                if (!string.IsNullOrEmpty(match.Id))
-                {
-                    // Une reconnexion ne transfère pas la confirmation à une autre association Windows.
-                    _endpointId ??= match.Id;
-                    if (string.Equals(_endpointId, match.Id, StringComparison.OrdinalIgnoreCase))
-                        return match;
-                }
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            throw new SecurityException("Impossible de vérifier l'association Windows de cette salle.", ex);
-        }
-        throw new SecurityException("Aucune association Windows unique, chiffrée et authentifiée pour l’adresse confirmée.");
-    }
-
-    private void RequireSameDevice(BluetoothLEDevice device, DeviceInformation endpoint)
+    private void RequireSameDevice(BluetoothLEDevice device)
     {
         try
         {
             var pairing = device.DeviceInformation.Pairing;
-            if (string.Equals(device.DeviceId, endpoint.Id, StringComparison.OrdinalIgnoreCase) &&
-                _room.AcceptsPeer(device.BluetoothAddress, pairing.IsPaired, pairing.ProtectionLevel))
+            if (_room.AcceptsPeer(device.DeviceId, device.BluetoothAddress, pairing.IsPaired, pairing.ProtectionLevel))
                 return;
         }
         catch (Exception ex)

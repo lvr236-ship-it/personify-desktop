@@ -12,7 +12,6 @@ public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm;
     private bool _closingDone;
-    private SavedRoom? _candidate;
 
     public MainWindow()
     {
@@ -34,7 +33,7 @@ public partial class MainWindow : Window
     {
         if (Snapshot.Demo)
             _vm.ShowDemo();
-        else if (!_vm.HasModule)
+        else
             Dispatcher.BeginInvoke(() => _vm.Menu.IsOpen = true, DispatcherPriority.ApplicationIdle);
 
         if (Snapshot.Folder is not null)
@@ -68,51 +67,30 @@ public partial class MainWindow : Window
         Close();
     }
 
-    private void OnOpenMenu(object sender, RoutedEventArgs e)
-    {
-        ClearConfirmation();
+    private void OnOpenMenu(object sender, RoutedEventArgs e) =>
         _vm.Menu.IsOpen = true;
-    }
 
     private async void OnSelectRoom(object sender, RoutedEventArgs e)
     {
-        if ((sender as FrameworkElement)?.Tag is RoomRow row)
-            await ChooseAsync(row.Room);
+        if (_vm.Menu.IsOpen && (sender as FrameworkElement)?.Tag is RoomRow { Target: { } target } row
+            && (_vm.Menu.Favorites.Contains(row) || _vm.Menu.Rooms.Contains(row)))
+            await ChooseAsync(target);
     }
 
-    private async Task ChooseAsync(SavedRoom? room)
+    private async Task ChooseAsync(ConfirmedRoom? room)
     {
         _vm.Menu.IsOpen = false;
-        ClearConfirmation();
-        if (Snapshot.Demo)
+        if (Snapshot.Demo || _closingDone || !IsEnabled)
             return;
         IsEnabled = false;
-        try { await _vm.ReleaseAsync(); }
+        try
+        {
+            await _vm.ReleaseAsync();
+            if (room is not null && !_closingDone)
+                _vm.SelectRoom(room);
+        }
         finally { IsEnabled = true; }
-        if (room is null || _closingDone)
-            return;
-        _candidate = room;
-        Confirmation.Visibility = Visibility.Visible;
-        PhysicalId.Focus();
     }
-
-    private void OnConfirmRoom(object sender, RoutedEventArgs e)
-    {
-        var room = _candidate;
-        var physicalId = PhysicalId.Text;
-        ClearConfirmation();
-        if (room is not null)
-            _vm.ConfirmRoom(room, physicalId);
-    }
-
-    private void ClearConfirmation()
-    {
-        _candidate = null;
-        PhysicalId.Clear();
-        Confirmation.Visibility = Visibility.Collapsed;
-    }
-
-    private void OnCancelRoom(object sender, RoutedEventArgs e) => ClearConfirmation();
 
     private void OnToggleFavorite(object sender, RoutedEventArgs e)
     {
@@ -126,8 +104,13 @@ public partial class MainWindow : Window
     private void OnMinimize(object sender, RoutedEventArgs e) => SystemCommands.MinimizeWindow(this);
     private void OnCloseWindow(object sender, RoutedEventArgs e) => Close();
 
-    private async void OnToggleConnection(object sender, RoutedEventArgs e) =>
-        await ChooseAsync(_vm.IsRunning ? null : _vm.LastRoom);
+    private async void OnToggleConnection(object sender, RoutedEventArgs e)
+    {
+        if (_vm.IsRunning)
+            await ChooseAsync(null);
+        else
+            _vm.Menu.IsOpen = true;
+    }
     private void OnRetryNow(object sender, RoutedEventArgs e) => _vm.RetryNow();
 
     private void OnLightOff(object sender, RoutedEventArgs e) => _vm.LightLevel = 0;
