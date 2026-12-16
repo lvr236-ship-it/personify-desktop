@@ -79,11 +79,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnSelectRoom(object sender, RoutedEventArgs e)
+    private async void OnSelectRoom(object sender, RoutedEventArgs e)
     {
         if (_closingDone || !IsEnabled || (sender as FrameworkElement)?.Tag is not RoomRow row)
             return;
-        _vm.SelectRoom(row);
+        await _vm.SelectRoomAsync(row);
     }
 
     private void OnToggleFavorite(object sender, RoutedEventArgs e)

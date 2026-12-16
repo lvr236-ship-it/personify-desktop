@@ -57,30 +57,7 @@ public sealed class RoomRow : ObservableObject
     }
 }
 
-// Instantané de présentation : ne contient ni endpoint Windows ni droit de commande.
-internal sealed class RoomChoice(RoomRow clicked, RoomRow[] rows)
-{
-    private static readonly StringComparer SimilarLabels = CultureInfo.InvariantCulture.CompareInfo.GetStringComparer(
-        CompareOptions.IgnoreCase | CompareOptions.IgnoreNonSpace | CompareOptions.IgnoreSymbols);
-    internal ulong Address { get; } = clicked.Address;
-    private readonly BluetoothAddressType _addressType = clicked.AddressType;
-    internal string? Label { get; } = clicked.Label;
-    internal string Name { get; } = clicked.Name;
-    private string? _laterConflict;
-
-    internal string? ConnectionIssue => Label is null ? "La salle sélectionnée n’annonce pas de nom lisible."
-        : _laterConflict ?? rows.Select(Conflict).FirstOrDefault(issue => issue is not null);
-
-    internal void Observe(RoomRow row) => _laterConflict ??= Conflict(row);
-
-    private string? Conflict(RoomRow row)
-    {
-        if (row.Address == Address && row.AddressType == _addressType)
-            return row.Label == Label ? null : "Le nom annoncé a changé depuis la sélection.";
-        return row.Address == Address || SimilarLabels.Equals(row.Label, Label)
-            ? "Plusieurs annonces ont la même adresse ou des noms trop semblables." : null;
-    }
-}
+internal sealed record RoomChoice(ManualRoom Target, string Name);
 
 public sealed class RoomMenuViewModel : ObservableObject
 {
@@ -89,7 +66,6 @@ public sealed class RoomMenuViewModel : ObservableObject
     private readonly Func<Action<DiscoveredModule>, Action<string>, IDisposable> _startScan;
     private readonly Dictionary<(ulong, BluetoothAddressType), RoomRow> _seen = [];
     private IDisposable? _scan;
-    private RoomChoice? _choice;
     private int _session;
     private string _hint = "";
     private bool _isOpen;
@@ -168,15 +144,13 @@ public sealed class RoomMenuViewModel : ObservableObject
         if (_seen.TryGetValue(key, out var existing))
         {
             existing.Update(module);
-            _choice?.Observe(existing);
             return;
         }
         var row = new RoomRow(module) { IsFavorite = _settings.IsFavorite(module.AddressText) };
         _seen.Add(key, row);
-        _choice?.Observe(row);
         (row.IsFavorite ? Favorites : Rooms).Add(row);
         if (Hint == Searching)
-            Hint = "Cliquez sur une salle pour la sélectionner, sans vous connecter.";
+            Hint = "Cliquez sur la salle à ouvrir.";
         OnPropertyChanged(nameof(HasFavorites));
     }
 
@@ -187,7 +161,7 @@ public sealed class RoomMenuViewModel : ObservableObject
     {
         if (!Contains(row))
             return null;
-        return _choice = new RoomChoice(row, _seen.Values.ToArray());
+        return new RoomChoice(new ManualRoom(row.Address, row.AddressType), row.Name);
     }
 
     public void ToggleFavorite(RoomRow row)

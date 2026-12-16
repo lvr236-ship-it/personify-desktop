@@ -103,34 +103,4 @@ public class RoomAuthorizationTests
         Assert.False((await client.WriteAutoAsync(Protocol.Light)).Success);
     }
 
-    [Theory]
-    [InlineData("missing", "Aucune association")]
-    [InlineData("unknown", "non identifiable")]
-    [InlineData("weak", "authentification n’est pas confirmé")]
-    [InlineData("cache", "absent du cache")]
-    [InlineData("unread", "ne peut pas être vérifié")]
-    [InlineData("services", "plusieurs services")]
-    [InlineData("duplicate", "ambiguë")]
-    [InlineData("alias", "ambiguë")]
-    [InlineData("renamed", "divergente")]
-    public void Local_diagnosis_is_negative_only_and_does_not_disclose_identifiers(string condition, string reason)
-    {
-        WindowsAssociation[] entries = condition switch
-        {
-            "missing" => [B],
-            "unknown" => [A with { AddressText = null }],
-            "weak" => [A with { Protection = DevicePairingProtectionLevel.Encryption, CachedProductServices = -1 }],
-            "cache" => [A with { CachedProductServices = 0 }],
-            "unread" => [A with { CachedProductServices = -1 }],
-            "services" => [A with { CachedProductServices = 2 }],
-            "duplicate" => [A, B with { AddressText = A.AddressText, CachedProductServices = 0 }],
-            "alias" => [A, B with { Name = "Burèau-1", CachedProductServices = 0 }],
-            _ => [A with { Name = "Autre salle" }]
-        };
-        var refusal = Assert.Throws<SecurityException>(() => ConfirmedRoom.Resolve(entries, Address, A.Name!, null));
-        Assert.Contains(reason, refusal.Message);
-        Assert.DoesNotContain(A.AddressText!, refusal.Message);
-        Assert.DoesNotContain(A.Name!, refusal.Message);
-        Assert.DoesNotContain(A.EndpointId, refusal.Message);
-    }
 }

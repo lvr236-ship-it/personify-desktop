@@ -12,9 +12,6 @@ public static class RoomInventory
     public static Task<IReadOnlyList<ConfirmedRoom>> ListAsync(CancellationToken ct = default) =>
         ReadAsync(null, ConfirmedRoom.FromInventory, ct);
 
-    public static Task<ConfirmedRoom> ResolveAsync(ulong address, string label, ConfirmedRoom? pinned, CancellationToken ct) =>
-        ReadAsync(null, records => ConfirmedRoom.Resolve(records, address, label, pinned), ct);
-
     internal static async Task RevalidateAsync(ConfirmedRoom chosen, CancellationToken ct) =>
         chosen.RequirePresent(await ReadAsync(chosen.EndpointId, ConfirmedRoom.FromInventory, ct).ConfigureAwait(false));
 

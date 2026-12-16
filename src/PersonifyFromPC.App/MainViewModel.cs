@@ -15,14 +15,12 @@ public sealed class MainViewModel : ObservableObject
     private readonly Action<Action> _post;
     private readonly AppSettings _settings;
     private readonly Action _save;
-    private readonly Func<ulong, string, ConfirmedRoom?, CancellationToken, Task<ConfirmedRoom>> _resolve;
-    private readonly Func<ConfirmedRoom, IRoomConnection> _open;
+    private readonly Func<ManualRoom, IRoomConnection> _open;
     private readonly DispatcherTimer _countdown;
     private readonly DispatcherTimer _noticeTimer;
     private IRoomConnection? _client;
     private RoomChoice? _selected;
-    private ConfirmedRoom? _pinned;
-    private Action? _cancelLookup;
+    private long _generation;
     private Task _released = Task.CompletedTask;
     private readonly string? _rememberedLabel;
     private LinkStatus _status = new(LinkState.Stopped, "Aucun module choisi");
@@ -33,12 +31,12 @@ public sealed class MainViewModel : ObservableObject
 
     private MainViewModel(AppSettings settings, Dispatcher dispatcher)
         : this(settings, new RoomMenuViewModel(settings, dispatcher), action => dispatcher.BeginInvoke(action),
-            settings.Save, RoomInventory.ResolveAsync, room => new PersonifyClient(room)) { }
+            settings.Save, room => new PersonifyClient(room, action => dispatcher.BeginInvoke(action))) { }
 
     internal MainViewModel(AppSettings settings, RoomMenuViewModel menu, Action<Action> post, Action save,
-        Func<ulong, string, ConfirmedRoom?, CancellationToken, Task<ConfirmedRoom>> resolve, Func<ConfirmedRoom, IRoomConnection> open)
+        Func<ManualRoom, IRoomConnection> open)
     {
-        (_settings, Menu, _post, _save, _resolve, _open) = (settings, menu, post, save, resolve, open);
+        (_settings, Menu, _post, _save, _open) = (settings, menu, post, save, open);
         _rememberedLabel = RoomRow.ReadLabel(settings.LastName);
 
         Light = new ControlChannel(Protocol.Light, TimeSpan.FromMilliseconds(250), CaptureSend);
@@ -71,12 +69,14 @@ public sealed class MainViewModel : ObservableObject
     // --- Connexion ---------------------------------------------------------------------------
 
     public LinkState State => _status.State;
-    public bool IsConnected => _client is not null && _status.State == LinkState.Connected;
-    public bool IsRunning => _status.State is LinkState.Connecting or LinkState.Connected or LinkState.WaitingRetry;
+    public bool IsConnected => _client is not null && _status.State is (LinkState.Connected or LinkState.ReadOnly);
+    public bool CanWrite => _client is not null && _status.State == LinkState.Connected;
+    public bool IsRunning => IsConnected || _status.State is LinkState.Connecting or LinkState.WaitingRetry;
 
     public string StatusText => _status.State switch
     {
         LinkState.Connected => "Connecté",
+        LinkState.ReadOnly => "Connecté · lecture seule",
         LinkState.Connecting => "Connexion…",
         LinkState.Blocked => "Connexion bloquée",
         LinkState.WaitingRetry when _status.NextAttempt is { } next =>
@@ -88,7 +88,7 @@ public sealed class MainViewModel : ObservableObject
 
     public Brush StatusBrush => (Brush)Application.Current.FindResource(_status.State switch
     {
-        LinkState.Connected => "StatusOk",
+        LinkState.Connected or LinkState.ReadOnly => "StatusOk",
         LinkState.Connecting => "StatusBusy",
         LinkState.WaitingRetry or LinkState.Blocked => "StatusError",
         _ => "StatusIdle",
@@ -96,13 +96,13 @@ public sealed class MainViewModel : ObservableObject
 
     public bool IsBusy => _status.State is LinkState.Connecting or LinkState.WaitingRetry;
 
-    public bool ShowBanner => _status.State is LinkState.WaitingRetry or LinkState.Blocked;
+    public bool ShowBanner => _status.State is LinkState.WaitingRetry or LinkState.Blocked or LinkState.ReadOnly;
     public bool CanRetry => _status.State == LinkState.WaitingRetry;
     public string BannerText => _status.Message;
     public string ConnectButtonText => IsRunning ? "Libérer" : "Connecter";
     public string ConnectButtonToolTip => IsRunning
         ? "Couper la connexion pour laisser le téléphone se connecter au module"
-        : "Vérifier l’association Windows et connecter uniquement la salle sélectionnée";
+        : "Ouvrir avec Windows uniquement le module sélectionné";
 
     public string Notice
     {
@@ -156,8 +156,8 @@ public sealed class MainViewModel : ObservableObject
         get => Temperature.IsAuto;
         set => _ = Temperature.SetAutoFromUserAsync(value);
     }
-    public bool CanDecreaseTemperature => IsConnected && (!Temperature.Known || Temperature.Value > Protocol.TemperatureSetpoint.Min);
-    public bool CanIncreaseTemperature => IsConnected && (!Temperature.Known || Temperature.Value < Protocol.TemperatureSetpoint.Max);
+    public bool CanDecreaseTemperature => CanWrite && (!Temperature.Known || Temperature.Value > Protocol.TemperatureSetpoint.Min);
+    public bool CanIncreaseTemperature => CanWrite && (!Temperature.Known || Temperature.Value < Protocol.TemperatureSetpoint.Max);
 
     public static string FormatSigned(double value)
     {
@@ -170,14 +170,13 @@ public sealed class MainViewModel : ObservableObject
 
     // --- Actions -----------------------------------------------------------------------------
 
-    public void SelectRoom(RoomRow row)
+    public async Task SelectRoomAsync(RoomRow row)
     {
         var choice = Menu.ChoiceForClick(row);
         if (choice is null)
             return;
-        _ = ReleaseAsync(); // révoque immédiatement ; Connecter attendra la fin de la libération
+        var released = ReleaseAsync(); // révoquer avant de publier le nouveau choix
         _selected = choice;
-        _pinned = null;
         Notice = "";
         OnPropertiesChanged(nameof(HasModule), nameof(RoomName), nameof(RoomHint), nameof(StatusText));
         Menu.IsOpen = false;
@@ -186,45 +185,33 @@ public sealed class MainViewModel : ObservableObject
             _settings.LastName = choice.Name; // affichage seulement ; aucune identité restaurée au démarrage
             _settings.LastAddress = _settings.LastAddressType = null;
             _save();
+            await OpenAfterReleaseAsync(choice, released, _generation);
         }
     }
 
-    public async Task ConnectSelectedAsync()
+    public Task ConnectSelectedAsync()
     {
         var choice = _selected;
         if (Snapshot.Demo || choice is null || IsRunning)
-            return;
+            return Task.CompletedTask;
         var released = ReleaseAsync();
-        using var request = new CancellationTokenSource();
-        Task callbacks = Task.CompletedTask;
-        _cancelLookup = () => callbacks = request.CancelAsync();
-        ApplyStatus(null, new LinkStatus(LinkState.Connecting, "Vérification de l’association Windows…"));
+        return OpenAfterReleaseAsync(choice, released, _generation);
+    }
+
+    private async Task OpenAfterReleaseAsync(RoomChoice choice, Task released, long generation)
+    {
+        ApplyStatus(null, new(LinkState.Connecting, "Ouverture de la salle sélectionnée…"));
         try
         {
-            await released.WaitAsync(request.Token);
-            request.Token.ThrowIfCancellationRequested();
-            if (choice.ConnectionIssue is { } issue)
-                throw new SecurityException(issue);
-            var room = await _resolve(choice.Address, choice.Label!, _pinned, request.Token);
-            if (request.IsCancellationRequested || !ReferenceEquals(choice, _selected))
-                return;
-            if (choice.ConnectionIssue is { } change)
-                throw new SecurityException(change);
-            _pinned = room;
-            Connect(room);
+            await released;
+            if (generation == _generation && ReferenceEquals(choice, _selected))
+                Connect(choice.Target);
         }
-        catch (OperationCanceledException) when (request.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            if (!request.IsCancellationRequested)
+            if (generation == _generation)
                 ApplyStatus(null, new(LinkState.Blocked, ex is SecurityException ? ex.Message
-                    : "Impossible de vérifier l’inventaire Windows ou d’ouvrir la connexion."));
-        }
-        finally
-        {
-            if (!request.IsCancellationRequested) _cancelLookup = null;
-            // Ne pas faire attendre le clic de sélection aux rappels d’annulation de Windows.
-            await callbacks;
+                    : "Impossible de libérer l’ancienne liaison ou d’ouvrir la salle sélectionnée."));
         }
     }
 
@@ -246,9 +233,9 @@ public sealed class MainViewModel : ObservableObject
         Temperature.SetFromDevice(0.5f);
     }
 
-    private void Connect(ConfirmedRoom confirmed)
+    private void Connect(ManualRoom target)
     {
-        var client = _open(confirmed);
+        var client = _open(target);
         client.StatusChanged += (_, status) => _post(() => ApplyStatus(client, status));
         client.StateUpdated += (_, state) => _post(() => ApplyState(client, state));
         _client = client;
@@ -258,13 +245,11 @@ public sealed class MainViewModel : ObservableObject
 
     public Task ReleaseAsync()
     {
+        ++_generation;
         var client = _client;
         _client = null;
         if (client is not null)
             _released = client.DisposeAsync().AsTask();
-        var cancel = _cancelLookup;
-        _cancelLookup = null;
-        cancel?.Invoke();
         ApplyStatus(null, new LinkStatus(LinkState.Stopped, "Déconnecté"));
         Light.Reset();
         Blind.Reset();
@@ -281,7 +266,7 @@ public sealed class MainViewModel : ObservableObject
             _countdown.Start();
         else
             _countdown.Stop();
-        OnPropertiesChanged(nameof(State), nameof(IsConnected), nameof(IsRunning), nameof(StatusText), nameof(StatusBrush),
+        OnPropertiesChanged(nameof(State), nameof(IsConnected), nameof(CanWrite), nameof(IsRunning), nameof(StatusText), nameof(StatusBrush),
             nameof(ShowBanner), nameof(CanRetry), nameof(BannerText), nameof(IsBusy), nameof(ConnectButtonText), nameof(ConnectButtonToolTip),
             nameof(CanDecreaseTemperature), nameof(CanIncreaseTemperature));
     }
@@ -298,11 +283,11 @@ public sealed class MainViewModel : ObservableObject
     private Func<ControlPoint, float?, Task>? CaptureSend()
     {
         var client = _client;
-        if (!IsConnected || client?.CaptureWriter() is not { } write)
+        if (!CanWrite || client?.CaptureWriter() is not { } write)
             return null;
         return async (point, value) =>
         {
-            if (!IsConnected || !ReferenceEquals(client, _client))
+            if (!CanWrite || !ReferenceEquals(client, _client))
                 return;
             var outcome = await write(point, value);
             if (!outcome.Success && ReferenceEquals(client, _client))
