@@ -5,7 +5,6 @@ using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Threading;
-using PersonifyFromPC.Core;
 
 namespace PersonifyFromPC.App;
 
@@ -80,26 +79,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void OnSelectRoom(object sender, RoutedEventArgs e)
+    private void OnSelectRoom(object sender, RoutedEventArgs e)
     {
         if (_closingDone || !IsEnabled || (sender as FrameworkElement)?.Tag is not RoomRow row)
             return;
-        await _vm.Menu.SelectOnClickAsync(row, ChooseAsync);
-    }
-
-    private async Task ChooseAsync(ConfirmedRoom? room)
-    {
-        _vm.Menu.IsOpen = false;
-        if (Snapshot.Demo || _closingDone || !IsEnabled)
-            return;
-        IsEnabled = false;
-        try
-        {
-            await _vm.ReleaseAsync();
-            if (room is not null && !_closingDone)
-                _vm.SelectRoom(room);
-        }
-        finally { IsEnabled = true; }
+        _vm.SelectRoom(row);
     }
 
     private void OnToggleFavorite(object sender, RoutedEventArgs e)
@@ -116,10 +100,12 @@ public partial class MainWindow : Window
 
     private async void OnToggleConnection(object sender, RoutedEventArgs e)
     {
+        if (_closingDone || Snapshot.Demo)
+            return;
         if (_vm.IsRunning)
-            await ChooseAsync(null);
+            await _vm.ReleaseAsync();
         else
-            _vm.Menu.IsOpen = true;
+            await _vm.ConnectSelectedAsync();
     }
     private void OnRetryNow(object sender, RoutedEventArgs e) => _vm.RetryNow();
 

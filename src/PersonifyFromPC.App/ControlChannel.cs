@@ -16,18 +16,16 @@ public sealed class ControlChannel
     private static readonly TimeSpan HoldAfterUserEdit = TimeSpan.FromSeconds(2.5);
 
     private readonly DispatcherTimer _debounce;
-    private readonly Func<ControlPoint, float, Task> _send;
-    private readonly Func<ControlPoint, Task>? _sendAuto;
+    private readonly Func<Func<ControlPoint, float?, Task>?> _captureSend;
+    private Func<Task>? _pending;
     private DateTime _ignoreDeviceUntil = DateTime.MinValue;
 
-    public ControlChannel(ControlPoint point, TimeSpan debounce, Func<ControlPoint, float, Task> send,
-        Func<ControlPoint, Task>? sendAuto = null)
+    public ControlChannel(ControlPoint point, TimeSpan debounce, Func<Func<ControlPoint, float?, Task>?> captureSend)
     {
         Point = point;
-        _send = send;
-        _sendAuto = point.SupportsAuto ? sendAuto : null;
+        _captureSend = captureSend;
         _debounce = new DispatcherTimer { Interval = debounce };
-        _debounce.Tick += OnDebounceTick;
+        _debounce.Tick += async (_, _) => await FlushPendingAsync();
     }
 
     public ControlPoint Point { get; }
@@ -39,12 +37,15 @@ public sealed class ControlChannel
     /// <summary>Vrai si le module régule seul ce point (mode Auto).</summary>
     public bool IsAuto { get; private set; }
 
-    public bool SupportsAuto => _sendAuto is not null;
+    public bool SupportsAuto => Point.SupportsAuto;
 
     public event Action? Changed;
 
     public void SetFromUser(double value)
     {
+        var send = _captureSend();
+        if (send is null)
+            return;
         value = Math.Clamp(value, Point.Min, Point.Max);
         if (Known && !IsAuto && Math.Abs(value - Value) < 0.001)
             return;
@@ -53,6 +54,7 @@ public sealed class ControlChannel
         IsAuto = false;
         _ignoreDeviceUntil = DateTime.UtcNow + HoldAfterUserEdit;
         _debounce.Stop();
+        _pending = () => send(Point, (float)value);
         _debounce.Start();
         Changed?.Invoke();
     }
@@ -63,15 +65,17 @@ public sealed class ControlChannel
     /// </summary>
     public async Task SetAutoFromUserAsync(bool auto)
     {
-        if (_sendAuto is null || auto == IsAuto)
+        var send = _captureSend();
+        if (send is null || !SupportsAuto || auto == IsAuto)
             return;
         _debounce.Stop();
+        _pending = null;
         _ignoreDeviceUntil = DateTime.UtcNow + HoldAfterUserEdit;
         if (auto)
         {
             IsAuto = true;
             Changed?.Invoke();
-            await _sendAuto(Point);
+            await send(Point, null);
         }
         else
         {
@@ -100,6 +104,7 @@ public sealed class ControlChannel
     public void Reset()
     {
         _debounce.Stop();
+        _pending = null;
         _ignoreDeviceUntil = DateTime.MinValue;
         Known = false;
         IsAuto = false;
@@ -107,10 +112,14 @@ public sealed class ControlChannel
         Changed?.Invoke();
     }
 
-    private async void OnDebounceTick(object? sender, EventArgs e)
+    internal Task FlushPendingAsync()
     {
         _debounce.Stop();
+        var pending = _pending;
+        _pending = null;
+        if (pending is null)
+            return Task.CompletedTask;
         _ignoreDeviceUntil = DateTime.UtcNow + HoldAfterUserEdit;
-        await _send(Point, (float)Value);
+        return pending();
     }
 }

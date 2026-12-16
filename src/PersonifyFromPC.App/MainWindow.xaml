@@ -190,7 +190,8 @@
             </Border>
             <TextBlock Text="{Binding Notice}" FontSize="12" Foreground="#B91C1C" TextWrapping="Wrap" Margin="0,0,0,10"
                        Visibility="{Binding ShowNotice, Converter={StaticResource BoolToVisibility}}" />
-            <TextBlock Style="{StaticResource Small}" Text="Rien ne bouge ? Coupe le mode Auto sur l'interrupteur." />
+            <TextBlock Style="{StaticResource Small}" Text="Rien ne bouge ? Coupe le mode Auto sur l'interrupteur."
+                       Visibility="{Binding IsConnected, Converter={StaticResource BoolToVisibility}}" />
             <TextBlock Style="{StaticResource Small}" FontSize="10.5" HorizontalAlignment="Center" Margin="0,12,0,0">
                 <Hyperlink Style="{StaticResource FooterLink}" Click="OnOpenRepository"
                            ToolTip="{x:Static local:MainViewModel.RepositoryUrl}">ON</Hyperlink>

@@ -22,129 +22,236 @@ public class RoomMenuTests
         public void Dispose() => Stopped = true;
     }
 
-    private sealed class MenuFixture
+    private sealed class Endpoint(ConfirmedRoom room) : IRoomConnection
     {
-        public List<Scan> Scans { get; } = [];
-        public List<ConfirmedRoom> Chosen { get; } = [];
-        public int Reads { get; private set; }
-        public RoomMenuViewModel Menu { get; }
-        public Scan Scanner => Scans[^1];
-
-        public MenuFixture(Func<CancellationToken, Task<IReadOnlyList<ConfirmedRoom>>> read, AppSettings? settings = null)
+        private readonly DispatchGate _gate = new();
+        public ConfirmedRoom Room => room;
+        public Task BeforeDispatch = Task.CompletedTask;
+        public Task Cleanup = Task.CompletedTask;
+        public int Writes;
+        public int Starts;
+        public bool Disposed;
+        public event EventHandler<LinkStatus>? StatusChanged;
+        public event EventHandler<ModuleState>? StateUpdated { add { } remove { } }
+        public void Start() => Starts++;
+        public void RetryNow() { }
+        public void Report(LinkState state) => StatusChanged?.Invoke(this, new(state, "État simulé"));
+        public Func<ControlPoint, float?, Task<WriteOutcome>> CaptureWriter() => async (_, _) =>
         {
-            Menu = new RoomMenuViewModel(settings ?? new(), (seen, failed) =>
+            await BeforeDispatch;
+            return _gate.Begin(() => { Writes++; return WriteOutcome.Ok; }) ?? new(false, "Libérée");
+        };
+        public ValueTask DisposeAsync()
+        {
+            _gate.Revoke();
+            Disposed = true;
+            return new(Cleanup);
+        }
+    }
+
+    private sealed class Fixture
+    {
+        public AppSettings Settings { get; }
+        public List<Scan> Scans { get; } = [];
+        public List<Endpoint> Connections { get; } = [];
+        public Scan Scanner => Scans[^1];
+        public int Reads, Saves;
+        public Func<CancellationToken, Task<WindowsAssociation[]>> Inventory = _ => Task.FromResult(new[] { A, B });
+        public RoomMenuViewModel Menu { get; }
+        public MainViewModel Vm { get; }
+        public Fixture(AppSettings? settings = null)
+        {
+            Settings = settings ?? new();
+            Menu = new(Settings, (seen, failed) =>
             {
                 var scan = new Scan(seen, failed);
                 Scans.Add(scan);
                 return scan;
-            }, ct => { Reads++; return read(ct); });
-            Menu.IsOpen = true;
+            });
+            Vm = new(Settings, Menu, a => a(), () => Saves++, async (address, label, pinned, ct) =>
+            {
+                Reads++;
+                return ConfirmedRoom.Resolve(await Inventory(ct), address, label, pinned);
+            }, room =>
+            {
+                var endpoint = new Endpoint(room);
+                Connections.Add(endpoint);
+                return endpoint;
+            });
         }
-
-        public Task Click(RoomRow row) =>
-            Menu.SelectOnClickAsync(row, room => { Chosen.Add(room); return Task.CompletedTask; });
-    }
-
-    [Theory]
-    [InlineData(false, "Aucune association")]
-    [InlineData(true, "Inventaire Windows indisponible")]
-    public async Task Discovery_and_signal_survive_empty_or_failed_inventory_even_for_a_favorite(bool fails, string reason)
-    {
-        var f = new MenuFixture(_ => fails
-            ? Task.FromException<IReadOnlyList<ConfirmedRoom>>(new InvalidOperationException())
-            : Task.FromResult<IReadOnlyList<ConfirmedRoom>>([]),
-            new AppSettings { Favorites = [new SavedRoom { Address = A.AddressText!, Name = "Ancien nom" }] });
-        Assert.Empty(f.Menu.Favorites);
-        f.Scanner.Seen(Ad());
-        var row = Assert.Single(f.Menu.Favorites);
-        Assert.Equal("Bureau 1", row.Name);
-        Assert.Equal(0, f.Reads);
-        Assert.Empty(f.Chosen);
-
-        await f.Click(row);
-        Assert.Equal(1, f.Reads);
-        Assert.Empty(f.Chosen);
-        Assert.True(f.Menu.IsOpen);
-        f.Scanner.Seen(Ad(name: "Atelier", rssi: -48));
-        Assert.Same(row, Assert.Single(f.Menu.Favorites));
-        Assert.Equal("Atelier", row.Name);
-        Assert.Equal((short)-48, row.Rssi);
-        Assert.Contains(reason, f.Menu.Hint);
-    }
-
-    [Fact]
-    public async Task Only_the_clicked_matching_inventory_object_is_delivered()
-    {
-        var inventory = ConfirmedRoom.FromInventory([B, A]);
-        var f = new MenuFixture(_ => Task.FromResult(inventory));
-        f.Scanner.Seen(Ad(Address + 1, "Bureau 2", -33));
-        f.Scanner.Seen(Ad(name: " bureau   1 ", rssi: -80));
-        Assert.Empty(f.Chosen);
-        Assert.Equal(0, f.Reads);
-        await f.Click(f.Menu.Rooms[1]);
-        Assert.Same(inventory.Single(r => r.EndpointId == A.EndpointId), Assert.Single(f.Chosen));
-    }
-
-    [Fact]
-    public async Task Address_and_label_must_both_agree_and_an_ambiguous_endpoint_is_not_selected()
-    {
-        var approved = Assert.Single(ConfirmedRoom.FromInventory([A]));
-        var inventory = new List<ConfirmedRoom> { approved };
-        var f = new MenuFixture(_ => Task.FromResult<IReadOnlyList<ConfirmedRoom>>(inventory));
-        f.Scanner.Seen(Ad(Address + 1)); // bon libellé, mauvaise adresse
-        await f.Click(Assert.Single(f.Menu.Rooms));
-        Assert.Empty(f.Chosen);
-        f.Menu.IsOpen = false;
-        f.Menu.IsOpen = true;
-        f.Scanner.Seen(Ad(name: "Bureau 2")); // bonne adresse, mauvais libellé
-        var row = Assert.Single(f.Menu.Rooms);
-        await f.Click(row);
-        Assert.Empty(f.Chosen);
-        f.Scanner.Seen(Ad());
-        inventory.Add(approved);
-        await f.Click(row);
-        Assert.Empty(f.Chosen);
-    }
-
-    [Fact]
-    public async Task Unnamed_and_indistinguishable_rooms_stay_visible_without_becoming_targets()
-    {
-        var f = new MenuFixture(_ => Task.FromResult(ConfirmedRoom.FromInventory([A])));
-        f.Scanner.Seen(Ad(name: null));
-        var row = Assert.Single(f.Menu.Rooms);
-        Assert.Equal("Salle sans nom lisible", row.Name);
-        await f.Click(row);
-        Assert.Contains("nom lisible", f.Menu.Hint);
-        f.Scanner.Seen(Ad());
-        Assert.Same(row, Assert.Single(f.Menu.Rooms));
-        f.Scanner.Seen(Ad(Address + 1, "Burèau-1", -30));
-        Assert.Equal(2, f.Menu.Rooms.Count);
-        await f.Click(row);
-        await f.Click(f.Menu.Rooms[1]);
-        Assert.Contains("semblables", f.Menu.Hint);
-        Assert.Empty(f.Chosen);
+        public void Choose(params DiscoveredModule[] ads)
+        {
+            Menu.IsOpen = true;
+            foreach (var ad in ads) Scanner.Seen(ad);
+            Vm.SelectRoom(Menu.Rooms[^1]);
+        }
     }
 
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Change_of_label_or_address_collision_during_lookup_blocks_handoff(bool rename)
+    public async Task Selection_updates_header_preferences_and_closes_without_reading_Windows(bool fails)
     {
-        var pending = new TaskCompletionSource<IReadOnlyList<ConfirmedRoom>>();
-        var f = new MenuFixture(_ => pending.Task);
+        var f = new Fixture(new() { Favorites = [new SavedRoom { Address = A.AddressText!, Name = "Ancien nom" }] });
+        f.Inventory = _ => fails ? Task.FromException<WindowsAssociation[]>(new InvalidOperationException("private"))
+            : Task.FromResult(Array.Empty<WindowsAssociation>());
+        f.Menu.IsOpen = true;
+        Assert.Empty(f.Menu.Favorites);
         f.Scanner.Seen(Ad());
-        var click = f.Click(Assert.Single(f.Menu.Rooms));
-        if (rename)
-        {
-            f.Scanner.Seen(Ad(name: "Bureau 3"));
-            f.Scanner.Seen(Ad());
-        }
-        else
-            f.Scanner.Seen(Ad(name: "Bureau 3") with { AddressType = BluetoothAddressType.Random });
-        pending.SetResult(ConfirmedRoom.FromInventory([A]));
-        await click;
-        Assert.Empty(f.Chosen);
-        Assert.True(f.Menu.IsOpen);
+        var row = Assert.Single(f.Menu.Favorites);
+        f.Scanner.Seen(Ad(name: "Atelier", rssi: -48));
+        Assert.Same(row, Assert.Single(f.Menu.Favorites));
+        Assert.Equal((short)-48, row.Rssi);
+        f.Vm.SelectRoom(row);
+        Assert.Equal("Atelier", f.Vm.RoomName);
+        Assert.Equal("Atelier", f.Settings.LastName);
+        Assert.Equal(1, f.Saves);
+        Assert.False(f.Menu.IsOpen);
+        Assert.True(f.Scanner.Stopped);
+        Assert.Equal(0, f.Reads);
+        Assert.Empty(f.Connections);
+        Assert.False(f.Vm.IsConnected);
+        f.Vm.LightLevel = 75;
+        await f.Vm.Light.SetAutoFromUserAsync(true);
+        Assert.False(f.Vm.Light.Known);
+        Assert.False(f.Vm.LightAuto);
+
+        await f.Vm.ConnectSelectedAsync();
+        Assert.Equal(1, f.Reads);
+        Assert.Contains(fails ? "inventaire" : "Aucune association", f.Vm.BannerText);
+        Assert.DoesNotContain("private", f.Vm.BannerText);
+        Assert.Equal("Atelier", f.Vm.RoomName);
+        Assert.Equal("Connecter", f.Vm.ConnectButtonText);
+        Assert.False(f.Vm.IsConnected);
+        Assert.Empty(f.Connections);
+    }
+
+    [Theory]
+    [InlineData(null, "Salle sans nom lisible", "nom lisible")]
+    [InlineData("Bureau 1", "Bureau 1", "semblables")]
+    [InlineData("Burèau-1", "Burèau-1", "semblables")]
+    public async Task Unnamed_or_similar_rows_can_be_chosen_but_cannot_authorize(string? label, string display, string reason)
+    {
+        var f = new Fixture();
+        f.Choose(Ad(), Ad(Address + 1, label));
+        Assert.Equal(display, f.Vm.RoomName);
+        Assert.Equal(display, f.Settings.LastName);
+        Assert.False(f.Menu.IsOpen);
+        Assert.False(f.Vm.ShowBanner);
+        Assert.Equal(0, f.Reads);
+        await f.Vm.ConnectSelectedAsync();
+        Assert.Contains(reason, f.Vm.BannerText);
+        Assert.Equal(display, f.Vm.RoomName);
+        Assert.Empty(f.Connections);
+    }
+
+    [Fact]
+    public async Task Only_Connecter_opens_the_exact_verified_endpoint_and_a_restored_label_cannot_connect()
+    {
+        var f = new Fixture(new() { LastName = "Bureau 2", LastAddress = B.AddressText });
+        Assert.Equal("Bureau 2", f.Vm.RoomName);
+        await f.Vm.ConnectSelectedAsync();
+        Assert.Equal(0, f.Reads);
+        f.Choose(Ad(Address + 1, "Bureau 2", -30), Ad(name: " bureau   1 ", rssi: -84));
+        Assert.Empty(f.Connections);
+        await f.Vm.ConnectSelectedAsync();
+        var endpoint = Assert.Single(f.Connections);
+        Assert.Equal(A.EndpointId, endpoint.Room.EndpointId);
+        Assert.Equal(1, endpoint.Starts);
+        Assert.False(f.Vm.IsConnected);
+        endpoint.Report(LinkState.Connected);
+        f.Vm.BlindLevel = 50;
+        await f.Vm.Blind.FlushPendingAsync();
+        Assert.Equal(1, endpoint.Writes);
+        await f.Vm.ReleaseAsync();
+        Assert.Equal("bureau 1", f.Vm.RoomName);
+        Assert.False(f.Vm.IsConnected);
+        f.Inventory = _ => Task.FromResult(new[] { A with { EndpointId = "replacement" } });
+        await f.Vm.ConnectSelectedAsync();
+        Assert.Single(f.Connections);
+        Assert.Equal(LinkState.Blocked, f.Vm.State);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Late_lookup_after_release_or_reselection_cannot_start_or_retarget(bool reselect)
+    {
+        var f = new Fixture();
+        var slow = new TaskCompletionSource<WindowsAssociation[]>();
+        CancellationToken old = default;
+        f.Inventory = ct => { old = ct; return slow.Task; };
+        f.Choose(Ad());
+        var obsolete = f.Vm.ConnectSelectedAsync();
+        if (reselect) f.Choose(Ad(Address + 1, "Bureau 2"));
+        else await f.Vm.ReleaseAsync();
+        Assert.True(old.IsCancellationRequested);
+        Assert.Empty(f.Connections);
+        f.Inventory = _ => Task.FromResult(new[] { A, B });
+        await f.Vm.ConnectSelectedAsync();
+        slow.SetResult([A]);
+        await obsolete;
+        Assert.Equal(reselect ? B.EndpointId : A.EndpointId, Assert.Single(f.Connections).Room.EndpointId);
+        Assert.Equal(reselect ? B.Name : A.Name, f.Vm.RoomName);
+    }
+
+    [Fact]
+    public async Task Reselect_revokes_inflight_Auto_and_debounce_before_old_release_finishes()
+    {
+        var f = new Fixture();
+        f.Choose(Ad());
+        await f.Vm.ConnectSelectedAsync();
+        var old = Assert.Single(f.Connections);
+        old.Report(LinkState.Connected);
+        var checkedWrite = new TaskCompletionSource();
+        var cleanup = new TaskCompletionSource();
+        old.BeforeDispatch = checkedWrite.Task;
+        old.Cleanup = cleanup.Task;
+        f.Vm.LightLevel = 23;
+        var inFlight = f.Vm.Temperature.SetAutoFromUserAsync(true);
+        Assert.False(inFlight.IsCompleted);
+
+        f.Choose(Ad(Address + 1, "Bureau 2"));
+        Assert.True(old.Disposed);
+        Assert.False(f.Menu.IsOpen);
+        Assert.Equal(B.Name, f.Vm.RoomName);
+        old.Report(LinkState.Connected);
+        Assert.False(f.Vm.IsConnected);
+        Assert.False(f.Vm.Light.Known);
+        Assert.False(f.Vm.TemperatureAuto);
+        var connectB = f.Vm.ConnectSelectedAsync();
+        Assert.Single(f.Connections);
+        cleanup.SetResult();
+        await connectB;
+        var next = f.Connections[1];
+        next.Report(LinkState.Connected);
+        await f.Vm.Light.FlushPendingAsync();
+        checkedWrite.SetResult();
+        await inFlight;
+        Assert.Equal(0, old.Writes);
+        Assert.Equal(0, next.Writes);
+        Assert.False(f.Vm.ShowNotice);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_new_observed_label_or_address_collision_during_verification_blocks_only_connection(bool rename)
+    {
+        var f = new Fixture();
+        var pending = new TaskCompletionSource<WindowsAssociation[]>();
+        f.Inventory = _ => pending.Task;
+        f.Choose(Ad());
+        var verify = f.Vm.ConnectSelectedAsync();
+        f.Menu.IsOpen = true;
+        f.Scanner.Seen(Ad(name: "Bureau 3") with
+            { AddressType = rename ? BluetoothAddressType.Public : BluetoothAddressType.Random });
+        f.Scanner.Seen(Ad());
+        pending.SetResult([A]);
+        await verify;
+        Assert.Empty(f.Connections);
+        Assert.Equal("Bureau 1", f.Vm.RoomName);
+        Assert.Equal(LinkState.Blocked, f.Vm.State);
     }
 
     [Fact]
@@ -152,57 +259,32 @@ public class RoomMenuTests
     {
         var scanner = new Scan(_ => { }, _ => { });
         RoomMenuViewModel? menu = null;
-        menu = new RoomMenuViewModel(new AppSettings(), (_, _) =>
-        {
-            menu!.IsOpen = false;
-            return scanner;
-        }, _ => throw new InvalidOperationException());
+        menu = new(new(), (_, _) => { menu!.IsOpen = false; return scanner; });
         menu.IsOpen = true;
         Assert.False(menu.IsOpen);
         Assert.True(scanner.Stopped);
     }
 
     [Fact]
-    public async Task Closing_stops_the_scanner_and_discards_late_events_and_results_after_reopen()
+    public void Closing_stops_the_scanner_and_discards_late_events_and_stale_row_clicks()
     {
-        var pending = new TaskCompletionSource<IReadOnlyList<ConfirmedRoom>>();
-        CancellationToken token = default;
-        var f = new MenuFixture(ct => { token = ct; return pending.Task; });
-        var previous = f.Scanner;
-        previous.Seen(Ad());
-        var oldRow = Assert.Single(f.Menu.Rooms);
-        var click = f.Click(oldRow);
-        f.Menu.IsOpen = false;
-        Assert.True(previous.Stopped);
-        Assert.True(token.IsCancellationRequested);
+        var f = new Fixture();
         f.Menu.IsOpen = true;
-        previous.Seen(Ad());
-        previous.Failed("Erreur périmée");
+        var oldScan = f.Scanner;
+        oldScan.Seen(Ad());
+        var oldRow = Assert.Single(f.Menu.Rooms);
+        f.Menu.IsOpen = false;
+        Assert.True(oldScan.Stopped);
+        f.Menu.IsOpen = true;
+        oldScan.Seen(Ad());
+        oldScan.Failed("Erreur périmée");
         Assert.Empty(f.Menu.Rooms);
         Assert.DoesNotContain("périmée", f.Menu.Hint);
         f.Scanner.Seen(Ad());
-        await f.Click(oldRow);
-        Assert.Equal(1, f.Reads);
-        pending.SetResult(ConfirmedRoom.FromInventory([A]));
-        await click;
-        Assert.Empty(f.Chosen);
-        Assert.NotSame(oldRow, Assert.Single(f.Menu.Rooms));
-    }
-
-    [Fact]
-    public async Task A_newer_room_click_wins_even_if_the_old_read_completes_last()
-    {
-        var inventory = ConfirmedRoom.FromInventory([A, B]);
-        var first = new TaskCompletionSource<IReadOnlyList<ConfirmedRoom>>();
-        bool slow = true;
-        var f = new MenuFixture(_ => slow ? first.Task : Task.FromResult(inventory));
-        f.Scanner.Seen(Ad());
-        f.Scanner.Seen(Ad(Address + 1, "Bureau 2"));
-        var obsolete = f.Click(f.Menu.Rooms[0]);
-        slow = false;
-        await f.Click(f.Menu.Rooms[1]);
-        first.SetResult(inventory);
-        await obsolete;
-        Assert.Equal(B.EndpointId, Assert.Single(f.Chosen).EndpointId);
+        f.Vm.SelectRoom(oldRow);
+        Assert.True(f.Menu.IsOpen);
+        Assert.False(f.Vm.HasModule);
+        Assert.Equal(0, f.Saves);
+        Assert.Equal(0, f.Reads);
     }
 }

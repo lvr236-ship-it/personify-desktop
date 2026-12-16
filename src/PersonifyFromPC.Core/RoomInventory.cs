@@ -10,25 +10,28 @@ public static class RoomInventory
     private const string AddressProperty = "System.Devices.Aep.DeviceAddress";
 
     public static Task<IReadOnlyList<ConfirmedRoom>> ListAsync(CancellationToken ct = default) =>
-        ReadAsync(null, ct);
+        ReadAsync(null, ConfirmedRoom.FromInventory, ct);
+
+    public static Task<ConfirmedRoom> ResolveAsync(ulong address, string label, ConfirmedRoom? pinned, CancellationToken ct) =>
+        ReadAsync(null, records => ConfirmedRoom.Resolve(records, address, label, pinned), ct);
 
     internal static async Task RevalidateAsync(ConfirmedRoom chosen, CancellationToken ct) =>
-        chosen.RequirePresent(await ReadAsync(chosen.EndpointId, ct).ConfigureAwait(false));
+        chosen.RequirePresent(await ReadAsync(chosen.EndpointId, ConfirmedRoom.FromInventory, ct).ConfigureAwait(false));
 
-    private static async Task<IReadOnlyList<ConfirmedRoom>> ReadAsync(string? selectedId, CancellationToken ct)
+    private static async Task<T> ReadAsync<T>(string? selectedId, Func<IReadOnlyList<WindowsAssociation>, T> assess, CancellationToken ct)
     {
+        var records = new List<WindowsAssociation>();
         try
         {
             var endpoints = await DeviceInformation.FindAllAsync(BluetoothLEDevice.GetDeviceSelectorFromPairingState(true),
                 new[] { AddressProperty }, DeviceInformationKind.AssociationEndpoint).AsTask(ct).ConfigureAwait(false);
-            var records = new List<WindowsAssociation>();
             foreach (var endpoint in endpoints)
             {
                 var pairing = endpoint.Pairing;
                 var paired = pairing.IsPaired;
                 var level = pairing.ProtectionLevel;
                 endpoint.Properties.TryGetValue(AddressProperty, out var address);
-                var serviceCount = 0;
+                var serviceCount = -1; // cache non interrogé / sélecteur indisponible
                 if (!string.IsNullOrWhiteSpace(endpoint.Id) && ConfirmedRoom.IsAuthenticated(paired, level)
                     && (selectedId is null || string.Equals(selectedId, endpoint.Id, StringComparison.OrdinalIgnoreCase)))
                 {
@@ -40,11 +43,15 @@ public static class RoomInventory
                 }
                 records.Add(new(endpoint.Id, address as string, endpoint.Name, paired, level, serviceCount));
             }
-            return ConfirmedRoom.FromInventory(records);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            throw new SecurityException("Impossible de vérifier l’inventaire Bluetooth associé à ce PC.", ex);
+            throw new SecurityException("Inventaire Windows indisponible : impossible de vérifier les associations sur ce PC.", ex);
+        }
+        try { return assess(records); }
+        catch (Exception ex) when (ex is not SecurityException and not OperationCanceledException)
+        {
+            throw new SecurityException("L’inventaire Windows ne permet pas de vérifier l’identité de cette salle.", ex);
         }
     }
 }

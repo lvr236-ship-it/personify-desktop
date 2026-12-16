@@ -25,6 +25,27 @@ public sealed record WriteOutcome(bool Success, string Message)
     public static readonly WriteOutcome Ok = new(true, "Commande envoyée");
 }
 
+public interface IRoomConnection : IAsyncDisposable
+{
+    event EventHandler<LinkStatus>? StatusChanged;
+    event EventHandler<ModuleState>? StateUpdated;
+    void Start();
+    void RetryNow();
+    Func<ControlPoint, float?, Task<WriteOutcome>>? CaptureWriter();
+}
+
+// Sérialiser la révocation avec le seul instant irréversible : la remise de l'opération à Windows.
+internal sealed class DispatchGate
+{
+    private readonly object _gate = new();
+    private bool _revoked;
+    internal void Revoke() { lock (_gate) _revoked = true; }
+    internal T? Begin<T>(Func<T?> submit) where T : class
+    {
+        lock (_gate) return _revoked ? null : submit();
+    }
+}
+
 /// <summary>
 /// Connexion à UN module, avec :
 /// - reconnexion automatique (backoff 2 → 30 s) : le module n'accepte qu'une connexion à la fois,
@@ -33,7 +54,7 @@ public sealed record WriteOutcome(bool Success, string Message)
 /// - écriture des commandes en write-without-response.
 /// Les événements sont levés sur des threads du pool : l'interface doit re-dispatcher.
 /// </summary>
-public sealed class PersonifyClient : IAsyncDisposable
+public sealed class PersonifyClient : IRoomConnection
 {
     public static readonly TimeSpan[] Backoff =
         [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30)];
@@ -44,6 +65,7 @@ public sealed class PersonifyClient : IAsyncDisposable
     private readonly ConfirmedRoom _room;
     private readonly SemaphoreSlim _gattLock = new(1, 1);
     private readonly object _signalGate = new();
+    private readonly DispatchGate _dispatch = new();
 
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
@@ -75,12 +97,13 @@ public sealed class PersonifyClient : IAsyncDisposable
     /// <summary>Coupe la connexion et arrête les tentatives : libère le module pour le téléphone.</summary>
     public async Task StopAsync()
     {
+        _dispatch.Revoke();
         Interlocked.Exchange(ref _started, 1);
         var cts = _runCts;
         var task = _runTask;
         if (cts is null || task is null)
             return;
-        cts.Cancel();
+        await cts.CancelAsync().ConfigureAwait(false);
         try
         {
             await task.ConfigureAwait(false);
@@ -117,7 +140,18 @@ public sealed class PersonifyClient : IAsyncDisposable
     }
 
     /// <summary>Écrit une valeur (bornée à la plage du point) sur le canal de commande.</summary>
-    public Task<WriteOutcome> WriteAsync(ControlPoint point, float value, CancellationToken ct = default)
+    public Task<WriteOutcome> WriteAsync(ControlPoint point, float value, CancellationToken ct = default) =>
+        WriteAsync(_link, point, value, ct);
+
+    public Func<ControlPoint, float?, Task<WriteOutcome>>? CaptureWriter()
+    {
+        var link = _link;
+        if (link is null || link.Ended.Task.IsCompleted || link.Lifetime.IsCancellationRequested) return null;
+        return (point, value) => value.HasValue ? WriteAsync(link, point, value.Value, default)
+            : WriteAutoAsync(link, point, default);
+    }
+
+    private Task<WriteOutcome> WriteAsync(Link? link, ControlPoint point, float value, CancellationToken ct)
     {
         byte[] payload;
         try
@@ -128,11 +162,14 @@ public sealed class PersonifyClient : IAsyncDisposable
         {
             return Task.FromResult(new WriteOutcome(false, ex.Message));
         }
-        return WritePayloadAsync(point, $"{point.Key}={point.Clamp(value)}", payload, ct);
+        return WritePayloadAsync(link, point, $"{point.Key}={point.Clamp(value)}", payload, ct);
     }
 
     /// <summary>Passe le point en mode Auto (consigne NaN, cahier des charges §5.3).</summary>
-    public Task<WriteOutcome> WriteAutoAsync(ControlPoint point, CancellationToken ct = default)
+    public Task<WriteOutcome> WriteAutoAsync(ControlPoint point, CancellationToken ct = default) =>
+        WriteAutoAsync(_link, point, ct);
+
+    private Task<WriteOutcome> WriteAutoAsync(Link? link, ControlPoint point, CancellationToken ct)
     {
         byte[] payload;
         try
@@ -143,12 +180,11 @@ public sealed class PersonifyClient : IAsyncDisposable
         {
             return Task.FromResult(new WriteOutcome(false, ex.Message));
         }
-        return WritePayloadAsync(point, $"{point.Key}=Auto", payload, ct);
+        return WritePayloadAsync(link, point, $"{point.Key}=Auto", payload, ct);
     }
 
-    private async Task<WriteOutcome> WritePayloadAsync(ControlPoint point, string description, byte[] payload, CancellationToken ct)
+    private async Task<WriteOutcome> WritePayloadAsync(Link? link, ControlPoint point, string description, byte[] payload, CancellationToken ct)
     {
-        var link = _link;
         if (link is null)
             return new WriteOutcome(false, "Pas connecté au module.");
 
@@ -162,11 +198,11 @@ public sealed class PersonifyClient : IAsyncDisposable
             await RoomInventory.RevalidateAsync(_room, ct).ConfigureAwait(false);
             RequireSameDevice(link.Device);
             RequireProtectedCommand(link.Command);
-            if (!CanUse(link))
+            var operation = _dispatch.Begin(() => !CanUse(link) || ct.IsCancellationRequested ? null
+                : link.Command.WriteValueWithResultAsync(payload.AsBuffer(), GattWriteOption.WriteWithoutResponse));
+            if (operation is null)
                 return new WriteOutcome(false, "Connexion libérée ou perdue.");
-            var result = await link.Command
-                .WriteValueWithResultAsync(payload.AsBuffer(), GattWriteOption.WriteWithoutResponse)
-                .AsTask(ct).ConfigureAwait(false);
+            var result = await operation.AsTask(ct).ConfigureAwait(false);
             Log.Info($"Écriture {description} [{Protocol.ToHex(payload)}] -> {result.Status}");
             if (result.Status != GattCommunicationStatus.Success)
             {
@@ -200,7 +236,11 @@ public sealed class PersonifyClient : IAsyncDisposable
         _ = Task.Run(async () =>
         {
             await Task.Delay(600).ConfigureAwait(false);
-            await RefreshAsync().ConfigureAwait(false);
+            if (ReferenceEquals(link, _link) && !link.Lifetime.IsCancellationRequested)
+            {
+                try { await ReadStateAsync(link, link.Lifetime).ConfigureAwait(false); }
+                catch (SecurityException ex) { link.Ended.TrySetResult(ex.Message); }
+            }
         });
         return WriteOutcome.Ok;
     }
@@ -274,7 +314,10 @@ public sealed class PersonifyClient : IAsyncDisposable
                 return "Le Bluetooth du PC est désactivé. Active-le dans les paramètres Windows.";
 
             await RoomInventory.RevalidateAsync(_room, ct).ConfigureAwait(false);
-            var device = await BluetoothLEDevice.FromIdAsync(_room.EndpointId).AsTask(ct).ConfigureAwait(false);
+            var opening = _dispatch.Begin(() => ct.IsCancellationRequested ? null : BluetoothLEDevice.FromIdAsync(_room.EndpointId));
+            if (opening is null)
+                return "Annulé.";
+            var device = await opening.AsTask(ct).ConfigureAwait(false);
             if (device is null)
                 return "Module introuvable (hors de portée ?). Nouvelle tentative automatique.";
 
@@ -310,7 +353,7 @@ public sealed class PersonifyClient : IAsyncDisposable
                 return BusyHint;
 
             ct.ThrowIfCancellationRequested();
-            Log.Info($"Connecté à {Protocol.FormatAddress(Address)} ({_room.Name})");
+            Log.Info("Connexion authentifiée établie.");
             _link = link; // Ne rendre la liaison accessible aux commandes qu'après toutes les vérifications.
             pending = null;
             return null;
@@ -413,7 +456,7 @@ public sealed class PersonifyClient : IAsyncDisposable
 
         try
         {
-            if (link.Disposed || link.Ended.Task.IsCompleted)
+            if (link.Disposed || link.Lifetime.IsCancellationRequested || link.Ended.Task.IsCompleted)
                 return null;
             var temperature = await ReadArrayAsync(link, Protocol.TemperatureArray, ct).ConfigureAwait(false);
             var light = await ReadArrayAsync(link, Protocol.LightArray, ct).ConfigureAwait(false);
@@ -552,11 +595,8 @@ public sealed class PersonifyClient : IAsyncDisposable
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    public async ValueTask DisposeAsync()
-    {
-        await StopAsync().ConfigureAwait(false);
-        _gattLock.Dispose();
-    }
+    // Des opérations précédemment mises en file peuvent encore relâcher le sémaphore managé.
+    public ValueTask DisposeAsync() => new(StopAsync());
 
     /// <summary>Objets WinRT d'une connexion ; tout libérer est nécessaire pour rendre la main au téléphone.</summary>
     private sealed class Link : IDisposable
