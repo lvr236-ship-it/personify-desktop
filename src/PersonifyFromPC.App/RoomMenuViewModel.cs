@@ -21,6 +21,8 @@ public sealed class RoomRow : ObservableObject
 
     public SavedRoom Room { get; }
     public string Address => Room.Address;
+    public string AddressHint => Protocol.TryParseAddress(Address, out var value)
+        ? $"Adresse annoncée · …{Protocol.FormatAddress(value)[^5..]}" : "Adresse inconnue";
     public string Name => string.IsNullOrWhiteSpace(_name) ? "Module sans nom" : _name!;
 
     public bool IsFavorite { get => _isFavorite; set => SetProperty(ref _isFavorite, value); }
@@ -187,11 +189,11 @@ public sealed class RoomMenuViewModel : ObservableObject
         OnPropertyChanged(nameof(NearbyHint));
     }
 
-    /// <summary>Ordre fixé à l'apparition (signal le plus fort en haut) : la liste ne bouge pas sous la souris.</summary>
+    /// <summary>Ordre stable par adresse ; le signal n'indique pas la salle à sélectionner.</summary>
     private void InsertNearby(RoomRow row)
     {
         var index = 0;
-        while (index < Nearby.Count && Nearby[index].Bars >= row.Bars)
+        while (index < Nearby.Count && string.CompareOrdinal(Nearby[index].Address, row.Address) < 0)
             index++;
         Nearby.Insert(index, row);
     }

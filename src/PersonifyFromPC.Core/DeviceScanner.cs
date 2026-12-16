@@ -46,7 +46,7 @@ public sealed class DeviceScanner : IDisposable
     public IReadOnlyList<DiscoveredModule> Snapshot()
     {
         lock (_gate)
-            return _modules.Values.OrderByDescending(m => m.Rssi).ToList();
+            return _modules.Values.OrderBy(m => m.Address).ToList();
     }
 
     public void Start()

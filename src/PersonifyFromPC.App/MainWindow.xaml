@@ -35,8 +35,11 @@
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock x:Name="RowName" Text="{Binding Name}" FontSize="13.5" Foreground="{StaticResource Ink}"
-                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock x:Name="RowName" Text="{Binding Name}" FontSize="13.5" Foreground="{StaticResource Ink}"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{Binding AddressHint}" Style="{StaticResource Small}" />
+                        </StackPanel>
                         <TextBlock Grid.Column="1" Text="{Binding StatusHint}" Style="{StaticResource Small}"
                                    VerticalAlignment="Center" Margin="8,0" />
                         <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Height="12">
@@ -138,6 +141,17 @@
             </Popup>
         </Grid>
 
+        <StackPanel x:Name="Confirmation" Visibility="Collapsed" Margin="26,4,26,10">
+            <Label Target="{Binding ElementName=PhysicalId}" Padding="0">
+                <TextBlock TextWrapping="Wrap" Text="Saisis l’adresse BLE complète de la salle depuis l’étiquette du module ou l’inventaire autorisé, jamais depuis le scan." />
+            </Label>
+            <TextBox x:Name="PhysicalId" Margin="0,6" AutomationProperties.Name="Adresse BLE de la source indépendante" />
+            <StackPanel Orientation="Horizontal">
+                <Button Content="Confirmer la salle" Padding="6,2" Click="OnConfirmRoom" />
+                <Button Content="Annuler" Margin="8,0,0,0" Padding="6,2" Click="OnCancelRoom" />
+            </StackPanel>
+        </StackPanel>
+
         <!-- Commandes -->
         <StackPanel Margin="26,10,26,0" IsEnabled="{Binding IsConnected}">
             <StackPanel Margin="0,0,0,20">
@@ -201,7 +215,10 @@
                     Visibility="{Binding ShowBanner, Converter={StaticResource BoolToVisibility}}">
                 <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="#92400E">
                     <Run Text="{Binding BannerText, Mode=OneWay}" />
-                    <Hyperlink Foreground="#92400E" Click="OnRetryNow">Réessayer</Hyperlink>
+                    <InlineUIContainer>
+                        <Button Content="Réessayer" Style="{StaticResource GhostButton}" Click="OnRetryNow"
+                                Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibility}}" />
+                    </InlineUIContainer>
                 </TextBlock>
             </Border>
             <TextBlock Text="{Binding Notice}" FontSize="12" Foreground="#B91C1C" TextWrapping="Wrap" Margin="0,0,0,10"

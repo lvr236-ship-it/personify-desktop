@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Security;
 using Windows.Devices.Bluetooth;
 using Windows.Devices.Bluetooth.GenericAttributeProfile;
+using Windows.Devices.Enumeration;
 using Windows.Devices.Radios;
 
 namespace PersonifyFromPC.Core;
@@ -13,6 +15,8 @@ public enum LinkState
     Connected,
     /// <summary>Échec ou perte de connexion ; nouvelle tentative programmée.</summary>
     WaitingRetry,
+    /// <summary>Identité ou protection non vérifiée. Aucune nouvelle tentative automatique.</summary>
+    Blocked,
 }
 
 public sealed record LinkStatus(LinkState State, string Message, DateTimeOffset? NextAttempt = null);
@@ -38,24 +42,21 @@ public sealed class PersonifyClient : IAsyncDisposable
     private const string BusyHint =
         "Module injoignable. Il n'accepte qu'une connexion à la fois : si l'app my Personify est ouverte sur un téléphone à proximité, ferme-la. Nouvelle tentative automatique.";
 
-    private readonly ulong _address;
-    private readonly BluetoothAddressType? _addressType;
+    private readonly ConfirmedRoom _room;
+    private string? _endpointId;
     private readonly SemaphoreSlim _gattLock = new(1, 1);
     private readonly object _signalGate = new();
 
     private CancellationTokenSource? _runCts;
     private Task? _runTask;
-    private Link? _link;
+    private int _started;
+    private volatile Link? _link;
     private TaskCompletionSource _wake = NewSignal();
-    private TaskCompletionSource _lost = NewSignal();
 
-    public PersonifyClient(ulong address, BluetoothAddressType? addressType = null)
-    {
-        _address = address;
-        _addressType = addressType;
-    }
+    public PersonifyClient(ConfirmedRoom room) =>
+        _room = room ?? throw new ArgumentNullException(nameof(room));
 
-    public ulong Address => _address;
+    public ulong Address => _room.Address;
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(3);
     public LinkStatus Status { get; private set; } = new(LinkState.Stopped, "Déconnecté");
     public ModuleState? LastState { get; private set; }
@@ -66,7 +67,7 @@ public sealed class PersonifyClient : IAsyncDisposable
     /// <summary>Démarre la boucle connexion / polling / reconnexion (idempotent).</summary>
     public void Start()
     {
-        if (_runTask is { IsCompleted: false })
+        if (Interlocked.Exchange(ref _started, 1) != 0)
             return;
         _runCts = new CancellationTokenSource();
         var ct = _runCts.Token;
@@ -76,6 +77,7 @@ public sealed class PersonifyClient : IAsyncDisposable
     /// <summary>Coupe la connexion et arrête les tentatives : libère le module pour le téléphone.</summary>
     public async Task StopAsync()
     {
+        Interlocked.Exchange(ref _started, 1);
         var cts = _runCts;
         var task = _runTask;
         if (cts is null || task is null)
@@ -106,7 +108,14 @@ public sealed class PersonifyClient : IAsyncDisposable
     public async Task<ModuleState?> RefreshAsync(CancellationToken ct = default)
     {
         var link = _link;
-        return link is null ? null : await ReadStateAsync(link, ct).ConfigureAwait(false);
+        if (link is null)
+            return null;
+        try { return await ReadStateAsync(link, ct).ConfigureAwait(false); }
+        catch (SecurityException ex)
+        {
+            link.Ended.TrySetResult(ex.Message);
+            return null;
+        }
     }
 
     /// <summary>Écrit une valeur (bornée à la plage du point) sur le canal de commande.</summary>
@@ -148,17 +157,30 @@ public sealed class PersonifyClient : IAsyncDisposable
         await _gattLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (!ReferenceEquals(link, _link))
-                return new WriteOutcome(false, "Connexion perdue.");
+            if (!CanUse(link))
+                return new WriteOutcome(false, "Connexion libérée ou perdue.");
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, link.Lifetime);
+            ct = lifetime.Token;
+            var endpoint = await ResolvePairedEndpointAsync(ct).ConfigureAwait(false);
+            RequireSameDevice(link.Device, endpoint);
+            RequireProtectedCommand(link.Command);
+            if (!CanUse(link))
+                return new WriteOutcome(false, "Connexion libérée ou perdue.");
             var result = await link.Command
                 .WriteValueWithResultAsync(payload.AsBuffer(), GattWriteOption.WriteWithoutResponse)
                 .AsTask(ct).ConfigureAwait(false);
             Log.Info($"Écriture {description} [{Protocol.ToHex(payload)}] -> {result.Status}");
             if (result.Status != GattCommunicationStatus.Success)
             {
-                Signal(ref _lost);
+                if (result.Status != GattCommunicationStatus.Unreachable)
+                    throw new SecurityException($"Commande protégée refusée ({result.Status}).");
+                link.Ended.TrySetResult(null);
                 return new WriteOutcome(false, DescribeStatus(result.Status));
             }
+        }
+        catch (OperationCanceledException) when (link.Lifetime.IsCancellationRequested)
+        {
+            return new WriteOutcome(false, "Connexion libérée.");
         }
         catch (OperationCanceledException)
         {
@@ -167,8 +189,9 @@ public sealed class PersonifyClient : IAsyncDisposable
         catch (Exception ex)
         {
             Log.Error($"Écriture {point.Key}", ex);
-            Signal(ref _lost);
-            return new WriteOutcome(false, "Échec de l'envoi de la commande.");
+            var reason = $"Envoi bloqué : {ex.Message}";
+            link.Ended.TrySetResult(reason);
+            return new WriteOutcome(false, reason);
         }
         finally
         {
@@ -183,6 +206,9 @@ public sealed class PersonifyClient : IAsyncDisposable
         });
         return WriteOutcome.Ok;
     }
+
+    private bool CanUse(Link link) => ReferenceEquals(link, _link) && !link.Ended.Task.IsCompleted
+        && !link.Lifetime.IsCancellationRequested && link.Device.ConnectionStatus == BluetoothConnectionStatus.Connected;
 
     private async Task RunAsync(CancellationToken ct)
     {
@@ -223,6 +249,11 @@ public sealed class PersonifyClient : IAsyncDisposable
                 await WaitAsync(delay, ct).ConfigureAwait(false);
             }
         }
+        catch (SecurityException ex)
+        {
+            Log.Warn(ex.Message);
+            SetStatus(LinkState.Blocked, ex.Message);
+        }
         finally
         {
             await TeardownAsync().ConfigureAwait(false);
@@ -232,6 +263,7 @@ public sealed class PersonifyClient : IAsyncDisposable
     /// <summary>Renvoie null si connecté, sinon le message d'erreur à afficher.</summary>
     private async Task<string?> TryConnectAsync(CancellationToken ct)
     {
+        Link? pending = null;
         try
         {
             var adapter = await BluetoothAdapter.GetDefaultAsync().AsTask(ct).ConfigureAwait(false);
@@ -243,27 +275,13 @@ public sealed class PersonifyClient : IAsyncDisposable
             if (radio is not null && radio.State != RadioState.On)
                 return "Le Bluetooth du PC est désactivé. Active-le dans les paramètres Windows.";
 
-            var device = _addressType is { } type
-                ? await BluetoothLEDevice.FromBluetoothAddressAsync(_address, type).AsTask(ct).ConfigureAwait(false)
-                : await BluetoothLEDevice.FromBluetoothAddressAsync(_address).AsTask(ct).ConfigureAwait(false);
+            var endpoint = await ResolvePairedEndpointAsync(ct).ConfigureAwait(false);
+            var device = await BluetoothLEDevice.FromIdAsync(endpoint.Id).AsTask(ct).ConfigureAwait(false);
             if (device is null)
                 return "Module introuvable (hors de portée ?). Nouvelle tentative automatique.";
 
-            var link = new Link(device);
-            _link = link;
-            device.ConnectionStatusChanged += OnConnectionStatusChanged;
-
-            try
-            {
-                // Garde la liaison ouverte entre deux lectures (sinon Windows la coupe au bout de quelques secondes).
-                link.Session = await GattSession.FromDeviceIdAsync(device.BluetoothDeviceId).AsTask(ct).ConfigureAwait(false);
-                if (link.Session is not null)
-                    link.Session.MaintainConnection = true;
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"GattSession indisponible : {ex.Message}");
-            }
+            var link = pending = new Link(device, ct);
+            RequireSameDevice(device, endpoint);
 
             var commandService = await GetServiceAsync(device, Protocol.CommandService, ct).ConfigureAwait(false);
             if (commandService.Error is not null)
@@ -273,7 +291,8 @@ public sealed class PersonifyClient : IAsyncDisposable
             var command = await GetCharacteristicAsync(commandService.Service!, Protocol.CommandCharacteristic, ct).ConfigureAwait(false);
             if (command.Error is not null)
                 return command.Error;
-            link.Command = command.Characteristic!;
+            link.Command = Protect(command.Characteristic!);
+            RequireProtectedCommand(link.Command);
 
             var liveService = await GetServiceAsync(device, Protocol.LiveDataService, ct).ConfigureAwait(false);
             if (liveService.Error is not null)
@@ -285,25 +304,103 @@ public sealed class PersonifyClient : IAsyncDisposable
                 var characteristic = await GetCharacteristicAsync(liveService.Service!, uuid, ct).ConfigureAwait(false);
                 if (characteristic.Error is not null)
                     return characteristic.Error;
-                link.LiveArrays[uuid] = characteristic.Characteristic!;
+                link.LiveArrays[uuid] = Protect(characteristic.Characteristic!);
             }
 
             var state = await ReadStateAsync(link, ct).ConfigureAwait(false);
             if (state is null)
                 return BusyHint;
 
-            Log.Info($"Connecté à {Protocol.FormatAddress(_address)} ({device.Name})");
+            ct.ThrowIfCancellationRequested();
+            Log.Info($"Connecté à {Protocol.FormatAddress(Address)} ({device.Name})");
+            _link = link; // Ne rendre la liaison accessible aux commandes qu'après toutes les vérifications.
+            pending = null;
             return null;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             return "Annulé.";
         }
-        catch (Exception ex)
+        catch (UnauthorizedAccessException ex)
+        {
+            throw new SecurityException("Windows refuse la connexion protégée à cette salle.", ex);
+        }
+        catch (Exception ex) when (ex is not SecurityException)
         {
             Log.Error("Connexion", ex);
             return $"Erreur Bluetooth : {ex.Message}";
         }
+        finally
+        {
+            pending?.Dispose();
+        }
+    }
+
+    private const string AddressProperty = "System.Devices.Aep.DeviceAddress";
+
+    private async Task<DeviceInformation> ResolvePairedEndpointAsync(CancellationToken ct)
+    {
+        // Interroger l'inventaire Windows des associations, jamais un homonyme ou une adresse de repli.
+        try
+        {
+            var endpoints = await DeviceInformation.FindAllAsync(BluetoothLEDevice.GetDeviceSelectorFromPairingState(true),
+                new[] { AddressProperty }, DeviceInformationKind.AssociationEndpoint).AsTask(ct).ConfigureAwait(false);
+            var matches = endpoints.Where(e => e.Properties.TryGetValue(AddressProperty, out var value)
+                && Protocol.TryParseAddress(value as string, out var address) && address == Address).Take(2).ToList();
+            if (matches.Count == 1 && _room.AcceptsPeer(Address, matches[0].Pairing.IsPaired, matches[0].Pairing.ProtectionLevel))
+            {
+                var match = matches[0];
+                if (!string.IsNullOrEmpty(match.Id))
+                {
+                    // Une reconnexion ne transfère pas la confirmation à une autre association Windows.
+                    _endpointId ??= match.Id;
+                    if (string.Equals(_endpointId, match.Id, StringComparison.OrdinalIgnoreCase))
+                        return match;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new SecurityException("Impossible de vérifier l'association Windows de cette salle.", ex);
+        }
+        throw new SecurityException("Aucune association Windows unique, chiffrée et authentifiée pour l’adresse confirmée.");
+    }
+
+    private void RequireSameDevice(BluetoothLEDevice device, DeviceInformation endpoint)
+    {
+        try
+        {
+            var pairing = device.DeviceInformation.Pairing;
+            if (string.Equals(device.DeviceId, endpoint.Id, StringComparison.OrdinalIgnoreCase) &&
+                _room.AcceptsPeer(device.BluetoothAddress, pairing.IsPaired, pairing.ProtectionLevel))
+                return;
+        }
+        catch (Exception ex)
+        {
+            throw new SecurityException("Impossible de vérifier l’identité de l’appareil connecté.", ex);
+        }
+        throw new SecurityException("L’appareil ne correspond pas à l’association authentifiée de cette salle.");
+    }
+
+    private static GattCharacteristic Protect(GattCharacteristic characteristic)
+    {
+        try
+        {
+            characteristic.ProtectionLevel = GattProtectionLevel.EncryptionAndAuthenticationRequired;
+            if (characteristic.ProtectionLevel == GattProtectionLevel.EncryptionAndAuthenticationRequired)
+                return characteristic;
+        }
+        catch (Exception ex)
+        {
+            throw new SecurityException("Impossible d’exiger le chiffrement et l’authentification GATT.", ex);
+        }
+        throw new SecurityException("Protection GATT chiffrée et authentifiée indisponible.");
+    }
+
+    private static void RequireProtectedCommand(GattCharacteristic command)
+    {
+        if (!ConfirmedRoom.AcceptsCommand(command.CharacteristicProperties, command.ProtectionLevel))
+            throw new SecurityException("Canal de commande GATT chiffré et authentifié requis.");
     }
 
     private async Task PollUntilLostAsync(CancellationToken ct)
@@ -311,26 +408,22 @@ public sealed class PersonifyClient : IAsyncDisposable
         var failures = 0;
         while (!ct.IsCancellationRequested)
         {
-            Task lost;
-            lock (_signalGate)
-                lost = _lost.Task;
-
-            await Task.WhenAny(Task.Delay(PollInterval, ct), lost).ConfigureAwait(false);
-            if (ct.IsCancellationRequested)
-                return;
-            if (lost.IsCompleted)
-            {
-                lock (_signalGate)
-                    _lost = NewSignal();
-            }
-
             var link = _link;
             if (link is null)
+                return;
+            await Task.WhenAny(Task.Delay(PollInterval, ct), link.Ended.Task).ConfigureAwait(false);
+            if (link.Ended.Task.IsCompleted)
+            {
+                if (await link.Ended.Task.ConfigureAwait(false) is { } reason)
+                    throw new SecurityException(reason);
+                return;
+            }
+            if (ct.IsCancellationRequested)
                 return;
             var state = await ReadStateAsync(link, ct).ConfigureAwait(false);
             if (state is null)
             {
-                if (++failures >= 2)
+                if (++failures >= 2 && !link.Ended.Task.IsCompleted)
                     return;
             }
             else
@@ -353,12 +446,12 @@ public sealed class PersonifyClient : IAsyncDisposable
 
         try
         {
-            if (link.Disposed)
+            if (link.Disposed || link.Ended.Task.IsCompleted)
                 return null;
             var temperature = await ReadArrayAsync(link, Protocol.TemperatureArray, ct).ConfigureAwait(false);
             var light = await ReadArrayAsync(link, Protocol.LightArray, ct).ConfigureAwait(false);
             var blind = await ReadArrayAsync(link, Protocol.BlindArray, ct).ConfigureAwait(false);
-            if (temperature is null || light is null || blind is null)
+            if (temperature is null || light is null || blind is null || link.Ended.Task.IsCompleted)
                 return null;
             var state = ModuleState.FromArrays(temperature, light, blind);
             LastState = state;
@@ -369,7 +462,13 @@ public sealed class PersonifyClient : IAsyncDisposable
         {
             return null;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException)
+        {
+            const string reason = "Lecture GATT authentifiée refusée.";
+            link.Ended.TrySetResult(reason);
+            throw new SecurityException(reason, ex);
+        }
+        catch (Exception ex) when (ex is not SecurityException)
         {
             Log.Warn($"Lecture : {ex.Message}");
             return null;
@@ -385,6 +484,8 @@ public sealed class PersonifyClient : IAsyncDisposable
         var result = await link.LiveArrays[uuid].ReadValueAsync(BluetoothCacheMode.Uncached).AsTask(ct).ConfigureAwait(false);
         if (result.Status != GattCommunicationStatus.Success)
         {
+            if (result.Status != GattCommunicationStatus.Unreachable)
+                throw new SecurityException($"Lecture GATT protégée refusée ({result.Status}).");
             Log.Warn($"Lecture {uuid} : {result.Status}");
             return null;
         }
@@ -396,9 +497,17 @@ public sealed class PersonifyClient : IAsyncDisposable
         var result = await device.GetGattServicesForUuidAsync(uuid, BluetoothCacheMode.Uncached).AsTask(ct).ConfigureAwait(false);
         Log.Info($"Service {uuid} : {result.Status} ({result.Services?.Count ?? 0}) proto={result.ProtocolError}");
         if (result.Status != GattCommunicationStatus.Success)
-            return (null, DescribeStatus(result.Status));
-        if (result.Services is not { Count: > 0 } services)
-            return (null, "Ce module n'expose pas le service attendu (est-ce bien un module Personify ?).");
+        {
+            if (result.Status == GattCommunicationStatus.Unreachable)
+                return (null, BusyHint);
+            throw new SecurityException($"Accès au service GATT refusé ({result.Status}).");
+        }
+        if (result.Services is not { Count: 1 } services)
+        {
+            if (result.Services is { } others)
+                foreach (var other in others) other.Dispose();
+            throw new SecurityException("Service GATT attendu absent ou ambigu.");
+        }
 
         var service = services[0];
         // Sans ouverture explicite, Windows renvoie souvent AccessDenied sur les caractéristiques.
@@ -409,6 +518,11 @@ public sealed class PersonifyClient : IAsyncDisposable
             service.Dispose();
             return (null, "Le module est déjà utilisé par un autre programme sur ce PC (ex. un ancien prototype Python). Ferme-le : reconnexion automatique ensuite.");
         }
+        if (open is not (GattOpenStatus.Success or GattOpenStatus.AlreadyOpened))
+        {
+            service.Dispose();
+            throw new SecurityException($"Ouverture du service GATT refusée ({open}).");
+        }
         return (service, null);
     }
 
@@ -416,15 +530,14 @@ public sealed class PersonifyClient : IAsyncDisposable
     {
         var result = await service.GetCharacteristicsForUuidAsync(uuid, BluetoothCacheMode.Uncached).AsTask(ct).ConfigureAwait(false);
         Log.Info($"Caractéristique {uuid} : {result.Status} ({result.Characteristics?.Count ?? 0}) proto={result.ProtocolError}");
-        if (result.Status == GattCommunicationStatus.AccessDenied)
-        {
-            result = await service.GetCharacteristicsForUuidAsync(uuid, BluetoothCacheMode.Cached).AsTask(ct).ConfigureAwait(false);
-            Log.Info($"Caractéristique {uuid} (cache) : {result.Status} ({result.Characteristics?.Count ?? 0})");
-        }
         if (result.Status != GattCommunicationStatus.Success)
-            return (null, DescribeStatus(result.Status));
-        if (result.Characteristics is not { Count: > 0 } characteristics)
-            return (null, "Caractéristique attendue absente sur ce module.");
+        {
+            if (result.Status == GattCommunicationStatus.Unreachable)
+                return (null, BusyHint);
+            throw new SecurityException($"Accès à la caractéristique GATT refusé ({result.Status}).");
+        }
+        if (result.Characteristics is not { Count: 1 } characteristics)
+            throw new SecurityException("Caractéristique GATT attendue absente ou ambiguë.");
         return (characteristics[0], null);
     }
 
@@ -435,13 +548,6 @@ public sealed class PersonifyClient : IAsyncDisposable
         GattCommunicationStatus.ProtocolError => "Erreur de protocole Bluetooth.",
         _ => $"Erreur Bluetooth ({status}).",
     };
-
-    private void OnConnectionStatusChanged(BluetoothLEDevice sender, object args)
-    {
-        Log.Info($"Statut de liaison : {sender.ConnectionStatus}");
-        if (sender.ConnectionStatus == BluetoothConnectionStatus.Disconnected)
-            Signal(ref _lost);
-    }
 
     private async Task WaitAsync(TimeSpan delay, CancellationToken ct)
     {
@@ -463,19 +569,12 @@ public sealed class PersonifyClient : IAsyncDisposable
         try
         {
             _link = null;
-            link.Device.ConnectionStatusChanged -= OnConnectionStatusChanged;
             link.Dispose();
         }
         finally
         {
             _gattLock.Release();
         }
-    }
-
-    private void Signal(ref TaskCompletionSource signal)
-    {
-        lock (_signalGate)
-            signal.TrySetResult();
     }
 
     private void SetStatus(LinkState state, string message, DateTimeOffset? nextAttempt = null)
@@ -493,29 +592,35 @@ public sealed class PersonifyClient : IAsyncDisposable
     }
 
     /// <summary>Objets WinRT d'une connexion ; tout libérer est nécessaire pour rendre la main au téléphone.</summary>
-    private sealed class Link(BluetoothLEDevice device) : IDisposable
+    private sealed class Link : IDisposable
     {
-        public BluetoothLEDevice Device { get; } = device;
-        public GattSession? Session { get; set; }
+        public Link(BluetoothLEDevice device, CancellationToken lifetime)
+        {
+            Device = device;
+            Lifetime = lifetime;
+            device.ConnectionStatusChanged += OnConnectionStatusChanged;
+        }
+
+        public BluetoothLEDevice Device { get; }
+        public CancellationToken Lifetime { get; }
+        public TaskCompletionSource<string?> Ended { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public List<GattDeviceService> Services { get; } = [];
         public GattCharacteristic Command { get; set; } = null!;
         public Dictionary<Guid, GattCharacteristic> LiveArrays { get; } = [];
         public bool Disposed { get; private set; }
+
+        private void OnConnectionStatusChanged(BluetoothLEDevice sender, object args)
+        {
+            if (sender.ConnectionStatus == BluetoothConnectionStatus.Disconnected)
+                Ended.TrySetResult(null);
+        }
 
         public void Dispose()
         {
             if (Disposed)
                 return;
             Disposed = true;
-            try
-            {
-                if (Session is not null)
-                {
-                    Session.MaintainConnection = false;
-                    Session.Dispose();
-                }
-            }
-            catch { /* au mieux */ }
+            Device.ConnectionStatusChanged -= OnConnectionStatusChanged;
             foreach (var service in Services)
             {
                 try { service.Dispose(); } catch { /* au mieux */ }

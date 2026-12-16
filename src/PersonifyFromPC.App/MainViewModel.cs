@@ -3,7 +3,6 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
 using PersonifyFromPC.Core;
-using Windows.Devices.Bluetooth;
 
 namespace PersonifyFromPC.App;
 
@@ -50,18 +49,23 @@ public sealed class MainViewModel : ObservableObject
     // --- Pièce -------------------------------------------------------------------------------
 
     public bool HasModule => Protocol.TryParseAddress(_settings.LastAddress, out _);
+    public SavedRoom? LastRoom => HasModule ? new SavedRoom
+    {
+        Address = _settings.LastAddress!, AddressType = _settings.LastAddressType, Name = _settings.LastName,
+    } : null;
     public string RoomName => HasModule ? (string.IsNullOrWhiteSpace(_settings.LastName) ? "Module sans nom" : _settings.LastName!) : "Choisir une pièce";
 
     // --- Connexion ---------------------------------------------------------------------------
 
     public LinkState State => _status.State;
     public bool IsConnected => _status.State == LinkState.Connected;
-    public bool IsRunning => _status.State != LinkState.Stopped;
+    public bool IsRunning => _status.State is LinkState.Connecting or LinkState.Connected or LinkState.WaitingRetry;
 
     public string StatusText => _status.State switch
     {
         LinkState.Connected => "Connecté",
         LinkState.Connecting => "Connexion…",
+        LinkState.Blocked => "Connexion bloquée",
         LinkState.WaitingRetry when _status.NextAttempt is { } next =>
             $"Nouvel essai dans {Math.Max(0, (int)Math.Ceiling((next - DateTimeOffset.Now).TotalSeconds))} s",
         LinkState.WaitingRetry => "Nouvel essai…",
@@ -72,13 +76,14 @@ public sealed class MainViewModel : ObservableObject
     {
         LinkState.Connected => "StatusOk",
         LinkState.Connecting => "StatusBusy",
-        LinkState.WaitingRetry => "StatusError",
+        LinkState.WaitingRetry or LinkState.Blocked => "StatusError",
         _ => "StatusIdle",
     });
 
     public bool IsBusy => _status.State is LinkState.Connecting or LinkState.WaitingRetry;
 
-    public bool ShowBanner => _status.State == LinkState.WaitingRetry;
+    public bool ShowBanner => _status.State is LinkState.WaitingRetry or LinkState.Blocked;
+    public bool CanRetry => _status.State == LinkState.WaitingRetry;
     public string BannerText => _status.Message;
     public string ConnectButtonText => IsRunning ? "Libérer" : "Connecter";
     public string ConnectButtonToolTip => IsRunning
@@ -151,53 +156,26 @@ public sealed class MainViewModel : ObservableObject
 
     // --- Actions -----------------------------------------------------------------------------
 
-    public void StartLastModule()
+    public void ConfirmRoom(SavedRoom room, string physicalId)
     {
-        if (!HasModule)
+        if (Snapshot.Demo || _client is not null)
             return;
-        BluetoothAddressType? type =Enum.TryParse<BluetoothAddressType>(_settings.LastAddressType, out var parsed) ? parsed : null;
-        Protocol.TryParseAddress(_settings.LastAddress, out var address);
-        Connect(address, type);
-    }
-
-    public async Task SelectRoomAsync(SavedRoom room)
-    {
-        Menu.IsOpen = false;
-        if (!Protocol.TryParseAddress(room.Address, out var address))
-            return;
-        if (string.Equals(room.Address, _settings.LastAddress, StringComparison.OrdinalIgnoreCase) && _client is not null)
+        var confirmed = ConfirmedRoom.Confirm(room.Address, physicalId);
+        if (confirmed is null)
         {
-            if (!IsRunning)
-                _client.Start();
+            ShowNoticeMessage("Salle non confirmée : adresse absente, invalide ou différente. Aucune connexion.");
             return;
         }
 
-        _settings.LastAddress = room.Address;
+        _settings.LastAddress = Protocol.FormatAddress(confirmed.Address);
         _settings.LastAddressType = room.AddressType;
         _settings.LastName = room.Name;
         _settings.Save();
         Log.Info($"Pièce choisie : {room.Name} ({room.Address})");
 
-        await StopClientAsync();
-        Light.Reset();
-        Blind.Reset();
-        Temperature.Reset();
+        Notice = "";
         OnPropertiesChanged(nameof(HasModule), nameof(RoomName));
-        BluetoothAddressType? type = Enum.TryParse<BluetoothAddressType>(room.AddressType, out var parsed) ? parsed : null;
-        Connect(address, type);
-    }
-
-    public async Task ToggleConnectionAsync()
-    {
-        if (_client is null)
-        {
-            StartLastModule();
-            return;
-        }
-        if (IsRunning)
-            await _client.StopAsync();
-        else
-            _client.Start();
+        Connect(confirmed);
     }
 
     public void RetryNow() => _client?.RetryNow();
@@ -210,8 +188,6 @@ public sealed class MainViewModel : ObservableObject
 
     public void ResetTemperature() => Temperature.SetFromUser(0);
 
-    public Task ShutdownAsync() => StopClientAsync();
-
     /// <summary>Captures de la documentation : affiche un état fictif sans toucher au Bluetooth.</summary>
     public void ShowDemo()
     {
@@ -221,22 +197,25 @@ public sealed class MainViewModel : ObservableObject
         Temperature.SetFromDevice(0.5f);
     }
 
-    private void Connect(ulong address, BluetoothAddressType? type)
+    private void Connect(ConfirmedRoom confirmed)
     {
-        var client = new PersonifyClient(address, type);
+        var client = new PersonifyClient(confirmed);
         client.StatusChanged += (_, status) => _dispatcher.BeginInvoke(() => ApplyStatus(client, status));
         client.StateUpdated += (_, state) => _dispatcher.BeginInvoke(() => ApplyState(client, state));
         _client = client;
         client.Start();
     }
 
-    private async Task StopClientAsync()
+    public async Task ReleaseAsync()
     {
         var client = _client;
         _client = null;
+        Light.Reset();
+        Blind.Reset();
+        Temperature.Reset();
+        ApplyStatus(null, new LinkStatus(LinkState.Stopped, "Déconnecté"));
         if (client is not null)
             await client.DisposeAsync();
-        ApplyStatus(null, new LinkStatus(LinkState.Stopped, "Déconnecté"));
     }
 
     private void ApplyStatus(PersonifyClient? source, LinkStatus status)
@@ -249,7 +228,7 @@ public sealed class MainViewModel : ObservableObject
         else
             _countdown.Stop();
         OnPropertiesChanged(nameof(State), nameof(IsConnected), nameof(IsRunning), nameof(StatusText), nameof(StatusBrush),
-            nameof(ShowBanner), nameof(BannerText), nameof(IsBusy), nameof(ConnectButtonText), nameof(ConnectButtonToolTip),
+            nameof(ShowBanner), nameof(CanRetry), nameof(BannerText), nameof(IsBusy), nameof(ConnectButtonText), nameof(ConnectButtonToolTip),
             nameof(CanDecreaseTemperature), nameof(CanIncreaseTemperature));
     }
 
