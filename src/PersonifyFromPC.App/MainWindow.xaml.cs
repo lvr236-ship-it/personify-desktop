@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
-using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Threading;
 
@@ -33,15 +32,17 @@ public partial class MainWindow : Window
     {
         if (Snapshot.Demo)
             _vm.ShowDemo();
+        else if (_vm.HasModule)
+            _vm.StartLastModule();
         else
-            Dispatcher.BeginInvoke(() => { if (!_closingDone) _vm.Menu.IsOpen = true; }, DispatcherPriority.ApplicationIdle);
+            Dispatcher.BeginInvoke(() => _vm.Menu.IsOpen = true, DispatcherPriority.ApplicationIdle);
 
         if (Snapshot.Folder is not null)
         {
             // Mode capture (développement) : écran principal, puis menu des pièces ouvert.
             Snapshot.Schedule(this, "main", 12);
             var open = new DispatcherTimer { Interval = TimeSpan.FromSeconds(13) };
-            open.Tick += (_, _) => { open.Stop(); if (!_closingDone) _vm.Menu.IsOpen = true; };
+            open.Tick += (_, _) => { open.Stop(); _vm.Menu.IsOpen = true; };
             open.Start();
             Snapshot.Schedule(RoomPopup.Child as FrameworkElement, null, "menu", 18);
         }
@@ -58,7 +59,7 @@ public partial class MainWindow : Window
         Hide();
         try
         {
-            await _vm.ReleaseAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            await _vm.ShutdownAsync().WaitAsync(TimeSpan.FromSeconds(5));
         }
         catch
         {
@@ -67,23 +68,12 @@ public partial class MainWindow : Window
         Close();
     }
 
-    private void OnOpenMenu(object sender, RoutedEventArgs e) =>
-        _vm.Menu.IsOpen = true;
-
-    private void OnMenuKeyDown(object sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Escape && _vm.Menu.IsOpen)
-        {
-            _vm.Menu.IsOpen = false;
-            e.Handled = true;
-        }
-    }
+    private void OnOpenMenu(object sender, RoutedEventArgs e) => _vm.Menu.IsOpen = true;
 
     private async void OnSelectRoom(object sender, RoutedEventArgs e)
     {
-        if (_closingDone || !IsEnabled || (sender as FrameworkElement)?.Tag is not RoomRow row)
-            return;
-        await _vm.SelectRoomAsync(row);
+        if ((sender as FrameworkElement)?.Tag is RoomRow row)
+            await _vm.SelectRoomAsync(row.Room);
     }
 
     private void OnToggleFavorite(object sender, RoutedEventArgs e)
@@ -98,20 +88,8 @@ public partial class MainWindow : Window
     private void OnMinimize(object sender, RoutedEventArgs e) => SystemCommands.MinimizeWindow(this);
     private void OnCloseWindow(object sender, RoutedEventArgs e) => Close();
 
-    private async void OnToggleConnection(object sender, RoutedEventArgs e)
-    {
-        if (_closingDone || Snapshot.Demo)
-            return;
-        if (_vm.IsRunning)
-            await _vm.ReleaseAsync();
-        else
-            await _vm.ConnectSelectedAsync();
-    }
+    private async void OnToggleConnection(object sender, RoutedEventArgs e) => await _vm.ToggleConnectionAsync();
     private void OnRetryNow(object sender, RoutedEventArgs e) => _vm.RetryNow();
-    private async void OnAuthenticate(object sender, RoutedEventArgs e)
-    {
-        if (!_closingDone && !Snapshot.Demo) await _vm.AuthenticateAsync();
-    }
 
     private void OnLightOff(object sender, RoutedEventArgs e) => _vm.LightLevel = 0;
     private void OnLightFull(object sender, RoutedEventArgs e) => _vm.LightLevel = 100;

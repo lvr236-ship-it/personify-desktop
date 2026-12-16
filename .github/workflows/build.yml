@@ -110,7 +110,7 @@ jobs:
 
   release:
     needs: [version, build]
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.ref_protected && github.event.created && !github.event.deleted
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
     runs-on: ubuntu-latest
     environment: release
     permissions:

@@ -24,9 +24,9 @@ public sealed class DeviceScanner : IDisposable
 {
     private readonly BluetoothLEAdvertisementWatcher _watcher;
     private readonly object _gate = new();
-    private readonly HashSet<(ulong, BluetoothAddressType)> _matches = [];
-    private readonly Dictionary<(ulong, BluetoothAddressType), string> _names = [];
-    private readonly Dictionary<(ulong, BluetoothAddressType), DiscoveredModule> _modules = [];
+    private readonly HashSet<ulong> _matches = [];
+    private readonly Dictionary<ulong, string> _names = [];
+    private readonly Dictionary<ulong, DiscoveredModule> _modules = [];
 
     /// <summary>Levé (sur un thread du pool) à chaque annonce d'un module reconnu.</summary>
     public event EventHandler<DiscoveredModule>? ModuleSeen;
@@ -46,7 +46,7 @@ public sealed class DeviceScanner : IDisposable
     public IReadOnlyList<DiscoveredModule> Snapshot()
     {
         lock (_gate)
-            return _modules.Values.OrderBy(m => m.Address).ToList();
+            return _modules.Values.OrderByDescending(m => m.Rssi).ToList();
     }
 
     public void Start()
@@ -87,7 +87,6 @@ public sealed class DeviceScanner : IDisposable
     {
         var ad = args.Advertisement;
         var address = args.BluetoothAddress;
-        var key = (address, args.BluetoothAddressType);
         var match = ad.ServiceUuids.Any(Protocol.IsProductUuid)
                     || ad.ManufacturerData.Any(m => m.CompanyId == Protocol.ManufacturerId);
 
@@ -95,14 +94,14 @@ public sealed class DeviceScanner : IDisposable
         lock (_gate)
         {
             if (!string.IsNullOrWhiteSpace(ad.LocalName))
-                _names[key] = ad.LocalName.Trim();
+                _names[address] = ad.LocalName.Trim();
             if (match)
-                _matches.Add(key);
-            if (!_matches.Contains(key))
+                _matches.Add(address);
+            if (!_matches.Contains(address))
                 return;
-            _names.TryGetValue(key, out var name);
+            _names.TryGetValue(address, out var name);
             module = new DiscoveredModule(address, args.BluetoothAddressType, name, args.RawSignalStrengthInDBm, args.Timestamp);
-            _modules[key] = module;
+            _modules[address] = module;
         }
         ModuleSeen?.Invoke(this, module);
     }

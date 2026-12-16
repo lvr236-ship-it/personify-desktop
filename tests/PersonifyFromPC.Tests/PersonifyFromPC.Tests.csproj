@@ -12,7 +12,6 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\..\src\PersonifyFromPC.App\PersonifyFromPC.csproj" />
     <ProjectReference Include="..\..\src\PersonifyFromPC.Core\PersonifyFromPC.Core.csproj" />
   </ItemGroup>
 </Project>

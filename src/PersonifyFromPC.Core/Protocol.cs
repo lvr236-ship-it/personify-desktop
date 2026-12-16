@@ -148,29 +148,14 @@ public static class Protocol
     public static string FormatAddress(ulong address) =>
         string.Join(':', Enumerable.Range(0, 6).Select(i => ((address >> (8 * (5 - i))) & 0xFF).ToString("X2", CultureInfo.InvariantCulture)));
 
-    /// <summary>Six octets hexadécimaux, contigus ou séparés uniformément par « : » ou « - ».</summary>
+    /// <summary>"AA:BB:CC:11:22:33" (ou sans séparateurs) -> adresse 48 bits.</summary>
     public static bool TryParseAddress(string? text, out ulong address)
     {
         address = 0;
-        if (text is null || text.Length is not (12 or 17))
+        if (string.IsNullOrWhiteSpace(text))
             return false;
-        ulong value = 0;
-        for (int i = 0; i < text.Length; i++)
-        {
-            if (text.Length == 17 && i % 3 == 2)
-            {
-                if (text[i] != text[2] || text[i] is not (':' or '-'))
-                    return false;
-                continue;
-            }
-            if (!char.IsAsciiHexDigit(text[i]))
-                return false;
-            value = (value << 4) | (uint)Uri.FromHex(text[i]);
-        }
-        if (value is 0 or 0xFFFFFFFFFFFFUL)
-            return false;
-        address = value;
-        return true;
+        var hex = text.Replace(":", "").Replace("-", "").Trim();
+        return hex.Length == 12 && ulong.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out address);
     }
 
     public static string ToHex(ReadOnlySpan<byte> data) => Convert.ToHexString(data);

@@ -1,182 +1,202 @@
 using System.Collections.ObjectModel;
-using System.Globalization;
-using System.Text;
 using System.Windows.Threading;
 using PersonifyFromPC.Core;
-using Windows.Devices.Bluetooth;
 
 namespace PersonifyFromPC.App;
 
+/// <summary>Une ligne du menu des pièces.</summary>
 public sealed class RoomRow : ObservableObject
 {
-    private DateTimeOffset _lastSeen;
-    private short _rssi;
     private bool _isFavorite;
+    private bool _isDetected;
+    private bool _isCurrent;
+    private short _rssi;
+    private string? _name;
 
-    internal RoomRow(DiscoveredModule module)
+    public RoomRow(SavedRoom room)
     {
-        Address = module.Address;
-        AddressType = module.AddressType;
-        Update(module);
+        Room = room;
+        _name = room.Name;
     }
 
-    internal ulong Address { get; }
-    internal BluetoothAddressType AddressType { get; }
-    internal string? Label { get; private set; }
-    public string Name => Label ?? "Salle sans nom lisible";
-    public short Rssi { get => _rssi; private set => SetProperty(ref _rssi, value); }
-    public bool IsFavorite { get => _isFavorite; internal set => SetProperty(ref _isFavorite, value); }
+    public SavedRoom Room { get; }
+    public string Address => Room.Address;
+    public string Name => string.IsNullOrWhiteSpace(_name) ? "Module sans nom" : _name!;
 
-    internal void Update(DiscoveredModule module)
+    public bool IsFavorite { get => _isFavorite; set => SetProperty(ref _isFavorite, value); }
+    public bool IsCurrent { get => _isCurrent; set => SetProperty(ref _isCurrent, value); }
+
+    public bool IsDetected
     {
-        if (module.LastSeen < _lastSeen)
-            return;
-        _lastSeen = module.LastSeen;
-        Rssi = module.Rssi;
-        var label = ReadLabel(module.Name);
-        if (Label != label)
+        get => _isDetected;
+        set
         {
-            Label = label;
+            if (SetProperty(ref _isDetected, value))
+                OnPropertiesChanged(nameof(Bars), nameof(StatusHint));
+        }
+    }
+
+    /// <summary>0 = non détecté, 1 à 4 = force du signal.</summary>
+    public int Bars => !_isDetected ? 0 : _rssi >= -60 ? 4 : _rssi >= -70 ? 3 : _rssi >= -82 ? 2 : 1;
+
+    public string StatusHint => _isDetected ? "" : "non détecté";
+
+    public void Seen(DiscoveredModule module)
+    {
+        _rssi = module.Rssi;
+        if (!string.IsNullOrWhiteSpace(module.Name) && module.Name != _name)
+        {
+            _name = module.Name;
+            Room.Name = module.Name;
             OnPropertyChanged(nameof(Name));
         }
-    }
-
-    internal static string? ReadLabel(string? name)
-    {
-        if (string.IsNullOrWhiteSpace(name) || name.Any(c => char.IsControl(c)
-                || char.GetUnicodeCategory(c) == UnicodeCategory.Format))
-            return null;
-        try
-        {
-            var label = string.Join(" ", name.Normalize(NormalizationForm.FormKC)
-                .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-            return label.Length != 0 && !Protocol.TryParseAddress(label, out _) && !Guid.TryParse(label, out _)
-                ? label : null;
-        }
-        catch (ArgumentException) { return null; } // Unicode mal formé dans l’annonce.
+        Room.AddressType = module.AddressType.ToString();
+        IsDetected = true;
+        OnPropertyChanged(nameof(Bars));
     }
 }
 
-internal sealed record RoomChoice(ManualRoom Target, string Name);
-
+/// <summary>
+/// Menu déroulant des pièces : favoris en tête (grisés s'ils ne sont pas détectés),
+/// puis les modules à proximité. Le scan BLE ne tourne que pendant que le menu est ouvert.
+/// </summary>
 public sealed class RoomMenuViewModel : ObservableObject
 {
-    private const string Searching = "Recherche de salles Personify à proximité…";
+    private static readonly TimeSpan NothingFoundAfter = TimeSpan.FromSeconds(12);
+
     private readonly AppSettings _settings;
-    private readonly Func<Action<DiscoveredModule>, Action<string>, IDisposable> _startScan;
-    private readonly Dictionary<(ulong, BluetoothAddressType), RoomRow> _seen = [];
-    private IDisposable? _scan;
-    private int _session;
-    private string _hint = "";
+    private readonly Func<string?> _currentAddress;
+    private readonly DispatcherTimer _refresh = new() { Interval = TimeSpan.FromMilliseconds(800) };
+    private DeviceScanner? _scanner;
+    private DateTime _startedAt;
+    private string? _error;
     private bool _isOpen;
 
-    internal RoomMenuViewModel(AppSettings settings, Dispatcher dispatcher)
-        : this(settings, (seen, failed) => StartScanner(dispatcher, seen, failed)) { }
-
-    internal RoomMenuViewModel(AppSettings settings, Func<Action<DiscoveredModule>, Action<string>, IDisposable> startScan) =>
-        (_settings, _startScan) = (settings, startScan);
+    public RoomMenuViewModel(AppSettings settings, Func<string?> currentAddress)
+    {
+        _settings = settings;
+        _currentAddress = currentAddress;
+        _refresh.Tick += (_, _) => Refresh();
+    }
 
     public ObservableCollection<RoomRow> Favorites { get; } = [];
-    public ObservableCollection<RoomRow> Rooms { get; } = [];
+    public ObservableCollection<RoomRow> Nearby { get; } = [];
+
     public bool HasFavorites => Favorites.Count > 0;
-    public string Hint { get => _hint; private set => SetProperty(ref _hint, value); }
+
+    public string NearbyHint => Nearby.Count > 0 ? ""
+        : _error ?? (DateTime.UtcNow - _startedAt > NothingFoundAfter
+            ? "Aucun autre module détecté. Bluetooth activé ? À portée ?"
+            : "Recherche…");
 
     public bool IsOpen
     {
         get => _isOpen;
         set
         {
-            if (!SetProperty(ref _isOpen, value) || _isOpen != value)
+            if (!SetProperty(ref _isOpen, value))
                 return;
-            int session = ++_session;
-            if (!value)
-            {
-                var previous = _scan;
-                _scan = null;
-                previous?.Dispose();
-                _seen.Clear();
-                Favorites.Clear();
-                Rooms.Clear();
-                OnPropertyChanged(nameof(HasFavorites));
-                return;
-            }
-            if (Snapshot.Demo)
-            {
-                Hint = "Démonstration · aucune connexion.";
-                foreach (var module in DemoData.Nearby())
-                    Seen(module);
-                return;
-            }
-            Hint = Searching;
-            try
-            {
-                var started = _startScan(m => { if (_session == session) Seen(m); },
-                    error => { if (_session == session) Hint = error; });
-                if (_session == session)
-                    _scan = started;
-                else
-                    started.Dispose();
-            }
-            catch (Exception)
-            {
-                if (_session == session)
-                    Hint = "La recherche des salles Bluetooth n’a pas pu démarrer.";
-            }
+            if (value)
+                Open();
+            else
+                Close();
         }
-    }
-
-    private static IDisposable StartScanner(Dispatcher dispatcher, Action<DiscoveredModule> seen, Action<string> failed)
-    {
-        var scanner = new DeviceScanner();
-        try
-        {
-            scanner.ModuleSeen += (_, module) => dispatcher.InvokeAsync(() => seen(module));
-            scanner.Failed += (_, error) => dispatcher.InvokeAsync(() => failed(error));
-            scanner.Start();
-            return scanner;
-        }
-        catch { scanner.Dispose(); throw; }
-    }
-
-    private void Seen(DiscoveredModule module)
-    {
-        var key = (module.Address, module.AddressType);
-        if (_seen.TryGetValue(key, out var existing))
-        {
-            existing.Update(module);
-            return;
-        }
-        var row = new RoomRow(module) { IsFavorite = _settings.IsFavorite(module.AddressText) };
-        _seen.Add(key, row);
-        (row.IsFavorite ? Favorites : Rooms).Add(row);
-        if (Hint == Searching)
-            Hint = "Cliquez sur la salle à ouvrir.";
-        OnPropertyChanged(nameof(HasFavorites));
-    }
-
-    private bool Contains(RoomRow row) => IsOpen && _seen.TryGetValue((row.Address, row.AddressType), out var listed)
-        && ReferenceEquals(listed, row);
-
-    internal RoomChoice? ChoiceForClick(RoomRow row)
-    {
-        if (!Contains(row))
-            return null;
-        return new RoomChoice(new ManualRoom(row.Address, row.AddressType), row.Name);
     }
 
     public void ToggleFavorite(RoomRow row)
     {
-        if (Snapshot.Demo || !Contains(row))
-            return;
-        if (_seen.Values.Count(r => r.Address == row.Address) != 1)
+        row.IsFavorite = _settings.ToggleFavorite(row.Room);
+        _settings.Save();
+        if (row.IsFavorite)
         {
-            Hint = "Favori inchangé : plusieurs annonces ont la même adresse.";
+            Nearby.Remove(row);
+            Favorites.Add(row);
+        }
+        else
+        {
+            Favorites.Remove(row);
+            if (row.IsDetected)
+                InsertNearby(row);
+        }
+        OnPropertiesChanged(nameof(HasFavorites), nameof(NearbyHint));
+    }
+
+    private void Open()
+    {
+        Favorites.Clear();
+        Nearby.Clear();
+        var current = _currentAddress();
+        foreach (var favorite in _settings.Favorites)
+            Favorites.Add(new RoomRow(favorite) { IsFavorite = true, IsCurrent = Same(favorite.Address, current) });
+
+        _error = null;
+        _startedAt = DateTime.UtcNow;
+        if (Snapshot.Demo)
+        {
+            Apply(DemoData.Nearby());
+            OnPropertiesChanged(nameof(HasFavorites), nameof(NearbyHint));
             return;
         }
-        (row.IsFavorite ? Favorites : Rooms).Remove(row);
-        row.IsFavorite = _settings.ToggleFavorite(new SavedRoom { Address = Protocol.FormatAddress(row.Address) });
-        _settings.Save();
-        (row.IsFavorite ? Favorites : Rooms).Add(row);
-        OnPropertyChanged(nameof(HasFavorites));
+        _scanner = new DeviceScanner();
+        _scanner.Failed += (_, message) => Dispatch(() => { _error = message; OnPropertyChanged(nameof(NearbyHint)); });
+        try
+        {
+            _scanner.Start();
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Démarrage du scan", ex);
+            _error = "Impossible de lancer le scan Bluetooth. Le Bluetooth est-il activé ?";
+        }
+        _refresh.Start();
+        OnPropertiesChanged(nameof(HasFavorites), nameof(NearbyHint));
     }
+
+    private void Close()
+    {
+        _refresh.Stop();
+        _scanner?.Dispose();
+        _scanner = null;
+    }
+
+    private void Refresh()
+    {
+        if (_scanner is not null)
+            Apply(_scanner.Snapshot());
+    }
+
+    private void Apply(IEnumerable<DiscoveredModule> modules)
+    {
+        var current = _currentAddress();
+        foreach (var module in modules)
+        {
+            var address = module.AddressText;
+            var row = Favorites.FirstOrDefault(r => Same(r.Address, address))
+                      ?? Nearby.FirstOrDefault(r => Same(r.Address, address));
+            if (row is null)
+            {
+                row = new RoomRow(SavedRoom.From(module)) { IsCurrent = Same(address, current) };
+                row.Seen(module);
+                InsertNearby(row);
+            }
+            else
+            {
+                row.Seen(module);
+            }
+        }
+        OnPropertyChanged(nameof(NearbyHint));
+    }
+
+    /// <summary>Ordre fixé à l'apparition (signal le plus fort en haut) : la liste ne bouge pas sous la souris.</summary>
+    private void InsertNearby(RoomRow row)
+    {
+        var index = 0;
+        while (index < Nearby.Count && Nearby[index].Bars >= row.Bars)
+            index++;
+        Nearby.Insert(index, row);
+    }
+
+    private static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private static void Dispatch(Action action) => System.Windows.Application.Current?.Dispatcher.BeginInvoke(action);
 }

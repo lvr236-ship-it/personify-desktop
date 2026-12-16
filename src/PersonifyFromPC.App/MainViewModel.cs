@@ -1,9 +1,9 @@
 using System.Globalization;
-using System.Security;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Threading;
 using PersonifyFromPC.Core;
+using Windows.Devices.Bluetooth;
 
 namespace PersonifyFromPC.App;
 
@@ -12,36 +12,23 @@ public sealed class MainViewModel : ObservableObject
     private static readonly CultureInfo French = CultureInfo.GetCultureInfo("fr-FR");
     public const double TemperatureStep = 0.5;
 
-    private readonly Action<Action> _post;
+    private readonly Dispatcher _dispatcher;
     private readonly AppSettings _settings;
-    private readonly Action _save;
-    private readonly Func<ManualRoom, IRoomConnection> _open;
     private readonly DispatcherTimer _countdown;
     private readonly DispatcherTimer _noticeTimer;
-    private IRoomConnection? _client;
-    private RoomChoice? _selected;
-    private long _generation;
-    private Task _released = Task.CompletedTask;
-    private readonly string? _rememberedLabel;
+    private PersonifyClient? _client;
     private LinkStatus _status = new(LinkState.Stopped, "Aucun module choisi");
     private string _notice = "";
 
     public MainViewModel(Dispatcher dispatcher)
-        : this(Snapshot.Demo ? DemoData.Settings() : AppSettings.Load(), dispatcher) { }
-
-    private MainViewModel(AppSettings settings, Dispatcher dispatcher)
-        : this(settings, new RoomMenuViewModel(settings, dispatcher), action => dispatcher.BeginInvoke(action),
-            settings.Save, room => new PersonifyClient(room, action => dispatcher.BeginInvoke(action))) { }
-
-    internal MainViewModel(AppSettings settings, RoomMenuViewModel menu, Action<Action> post, Action save,
-        Func<ManualRoom, IRoomConnection> open)
     {
-        (_settings, Menu, _post, _save, _open) = (settings, menu, post, save, open);
-        _rememberedLabel = RoomRow.ReadLabel(settings.LastName);
+        _dispatcher = dispatcher;
+        _settings = Snapshot.Demo ? DemoData.Settings() : AppSettings.Load();
+        Menu = new RoomMenuViewModel(_settings, () => _settings.LastAddress);
 
-        Light = new ControlChannel(Protocol.Light, TimeSpan.FromMilliseconds(250), CaptureSend);
-        Blind = new ControlChannel(Protocol.Blind, TimeSpan.FromMilliseconds(250), CaptureSend);
-        Temperature = new ControlChannel(Protocol.TemperatureSetpoint, TimeSpan.FromMilliseconds(600), CaptureSend);
+        Light = new ControlChannel(Protocol.Light, TimeSpan.FromMilliseconds(250), SendAsync, SendAutoAsync);
+        Blind = new ControlChannel(Protocol.Blind, TimeSpan.FromMilliseconds(250), SendAsync);
+        Temperature = new ControlChannel(Protocol.TemperatureSetpoint, TimeSpan.FromMilliseconds(600), SendAsync, SendAutoAsync);
         Light.Changed += () => OnPropertiesChanged(nameof(LightLevel), nameof(LightText), nameof(LightAuto));
         Blind.Changed += () => OnPropertiesChanged(nameof(BlindLevel), nameof(BlindText));
         Temperature.Changed += () => OnPropertiesChanged(nameof(TemperatureText), nameof(TemperatureAuto),
@@ -62,48 +49,41 @@ public sealed class MainViewModel : ObservableObject
 
     // --- Pièce -------------------------------------------------------------------------------
 
-    public bool HasModule => _selected is not null;
-    public string RoomName => _selected?.Name ?? _rememberedLabel ?? "Choisir une pièce";
-    public string RoomHint => HasModule ? "Changer de pièce" : "Choisir une pièce à proximité";
+    public bool HasModule => Protocol.TryParseAddress(_settings.LastAddress, out _);
+    public string RoomName => HasModule ? (string.IsNullOrWhiteSpace(_settings.LastName) ? "Module sans nom" : _settings.LastName!) : "Choisir une pièce";
 
     // --- Connexion ---------------------------------------------------------------------------
 
     public LinkState State => _status.State;
-    public bool IsConnected => _client is not null && _status.State is (LinkState.Connected or LinkState.ReadOnly);
-    public bool CanWrite => _client is not null && _status.State == LinkState.Connected;
-    public bool IsRunning => IsConnected || _status.State is LinkState.Connecting or LinkState.WaitingRetry;
+    public bool IsConnected => _status.State == LinkState.Connected;
+    public bool IsRunning => _status.State != LinkState.Stopped;
 
     public string StatusText => _status.State switch
     {
         LinkState.Connected => "Connecté",
-        LinkState.ReadOnly => "Connecté · lecture seule",
         LinkState.Connecting => "Connexion…",
-        LinkState.Blocked => "Connexion bloquée",
         LinkState.WaitingRetry when _status.NextAttempt is { } next =>
             $"Nouvel essai dans {Math.Max(0, (int)Math.Ceiling((next - DateTimeOffset.Now).TotalSeconds))} s",
         LinkState.WaitingRetry => "Nouvel essai…",
-        _ => Snapshot.Demo ? "Démonstration · hors ligne" : HasModule ? "Déconnecté"
-            : _rememberedLabel is null ? "Aucune pièce sélectionnée" : "Dernier choix · hors ligne",
+        _ => HasModule ? "Déconnecté" : "Aucune pièce sélectionnée",
     };
 
     public Brush StatusBrush => (Brush)Application.Current.FindResource(_status.State switch
     {
-        LinkState.Connected or LinkState.ReadOnly => "StatusOk",
+        LinkState.Connected => "StatusOk",
         LinkState.Connecting => "StatusBusy",
-        LinkState.WaitingRetry or LinkState.Blocked => "StatusError",
+        LinkState.WaitingRetry => "StatusError",
         _ => "StatusIdle",
     });
 
     public bool IsBusy => _status.State is LinkState.Connecting or LinkState.WaitingRetry;
 
-    public bool ShowBanner => _status.State is LinkState.WaitingRetry or LinkState.Blocked or LinkState.ReadOnly;
-    public bool CanRetry => _status.State == LinkState.WaitingRetry;
-    public bool CanAuthenticate => IsConnected && _status.CanAuthenticate;
+    public bool ShowBanner => _status.State == LinkState.WaitingRetry;
     public string BannerText => _status.Message;
     public string ConnectButtonText => IsRunning ? "Libérer" : "Connecter";
     public string ConnectButtonToolTip => IsRunning
         ? "Couper la connexion pour laisser le téléphone se connecter au module"
-        : "Ouvrir avec Windows uniquement le module sélectionné";
+        : "Se connecter au module";
 
     public string Notice
     {
@@ -157,8 +137,8 @@ public sealed class MainViewModel : ObservableObject
         get => Temperature.IsAuto;
         set => _ = Temperature.SetAutoFromUserAsync(value);
     }
-    public bool CanDecreaseTemperature => CanWrite && (!Temperature.Known || Temperature.Value > Protocol.TemperatureSetpoint.Min);
-    public bool CanIncreaseTemperature => CanWrite && (!Temperature.Known || Temperature.Value < Protocol.TemperatureSetpoint.Max);
+    public bool CanDecreaseTemperature => IsConnected && (!Temperature.Known || Temperature.Value > Protocol.TemperatureSetpoint.Min);
+    public bool CanIncreaseTemperature => IsConnected && (!Temperature.Known || Temperature.Value < Protocol.TemperatureSetpoint.Max);
 
     public static string FormatSigned(double value)
     {
@@ -171,54 +151,56 @@ public sealed class MainViewModel : ObservableObject
 
     // --- Actions -----------------------------------------------------------------------------
 
-    public async Task SelectRoomAsync(RoomRow row)
+    public void StartLastModule()
     {
-        var choice = Menu.ChoiceForClick(row);
-        if (choice is null)
+        if (!HasModule)
             return;
-        var released = ReleaseAsync(); // révoquer avant de publier le nouveau choix
-        _selected = choice;
-        Notice = "";
-        OnPropertiesChanged(nameof(HasModule), nameof(RoomName), nameof(RoomHint), nameof(StatusText));
+        BluetoothAddressType? type =Enum.TryParse<BluetoothAddressType>(_settings.LastAddressType, out var parsed) ? parsed : null;
+        Protocol.TryParseAddress(_settings.LastAddress, out var address);
+        Connect(address, type);
+    }
+
+    public async Task SelectRoomAsync(SavedRoom room)
+    {
         Menu.IsOpen = false;
-        if (!Snapshot.Demo)
+        if (!Protocol.TryParseAddress(room.Address, out var address))
+            return;
+        if (string.Equals(room.Address, _settings.LastAddress, StringComparison.OrdinalIgnoreCase) && _client is not null)
         {
-            _settings.LastName = choice.Name; // affichage seulement ; aucune identité restaurée au démarrage
-            _settings.LastAddress = _settings.LastAddressType = null;
-            _save();
-            await OpenAfterReleaseAsync(choice, released, _generation);
+            if (!IsRunning)
+                _client.Start();
+            return;
         }
+
+        _settings.LastAddress = room.Address;
+        _settings.LastAddressType = room.AddressType;
+        _settings.LastName = room.Name;
+        _settings.Save();
+        Log.Info($"Pièce choisie : {room.Name} ({room.Address})");
+
+        await StopClientAsync();
+        Light.Reset();
+        Blind.Reset();
+        Temperature.Reset();
+        OnPropertiesChanged(nameof(HasModule), nameof(RoomName));
+        BluetoothAddressType? type = Enum.TryParse<BluetoothAddressType>(room.AddressType, out var parsed) ? parsed : null;
+        Connect(address, type);
     }
 
-    public Task ConnectSelectedAsync()
+    public async Task ToggleConnectionAsync()
     {
-        var choice = _selected;
-        if (Snapshot.Demo || choice is null || IsRunning)
-            return Task.CompletedTask;
-        var released = ReleaseAsync();
-        return OpenAfterReleaseAsync(choice, released, _generation);
-    }
-
-    private async Task OpenAfterReleaseAsync(RoomChoice choice, Task released, long generation)
-    {
-        ApplyStatus(null, new(LinkState.Connecting, "Ouverture de la salle sélectionnée…"));
-        try
+        if (_client is null)
         {
-            await released;
-            if (generation == _generation && ReferenceEquals(choice, _selected))
-                Connect(choice.Target);
+            StartLastModule();
+            return;
         }
-        catch (Exception ex)
-        {
-            if (generation == _generation)
-                ApplyStatus(null, new(LinkState.Blocked, ex is SecurityException ? ex.Message
-                    : "Impossible de libérer l’ancienne liaison ou d’ouvrir la salle sélectionnée."));
-        }
+        if (IsRunning)
+            await _client.StopAsync();
+        else
+            _client.Start();
     }
 
     public void RetryNow() => _client?.RetryNow();
-    public Task AuthenticateAsync() => CanAuthenticate && _client is { } client
-        ? client.AuthenticateAsync() : Task.CompletedTask;
 
     public void StepTemperature(int direction)
     {
@@ -228,39 +210,36 @@ public sealed class MainViewModel : ObservableObject
 
     public void ResetTemperature() => Temperature.SetFromUser(0);
 
+    public Task ShutdownAsync() => StopClientAsync();
+
     /// <summary>Captures de la documentation : affiche un état fictif sans toucher au Bluetooth.</summary>
     public void ShowDemo()
     {
+        ApplyStatus(null, new LinkStatus(LinkState.Connected, "Connecté"));
         Light.SetFromDevice(70);
         Blind.SetFromDevice(0);
         Temperature.SetFromDevice(0.5f);
     }
 
-    private void Connect(ManualRoom target)
+    private void Connect(ulong address, BluetoothAddressType? type)
     {
-        var client = _open(target);
-        client.StatusChanged += (_, status) => _post(() => ApplyStatus(client, status));
-        client.StateUpdated += (_, state) => _post(() => ApplyState(client, state));
+        var client = new PersonifyClient(address, type);
+        client.StatusChanged += (_, status) => _dispatcher.BeginInvoke(() => ApplyStatus(client, status));
+        client.StateUpdated += (_, state) => _dispatcher.BeginInvoke(() => ApplyState(client, state));
         _client = client;
-        ApplyStatus(client, new LinkStatus(LinkState.Connecting, "Connexion au module…"));
         client.Start();
     }
 
-    public Task ReleaseAsync()
+    private async Task StopClientAsync()
     {
-        ++_generation;
         var client = _client;
         _client = null;
         if (client is not null)
-            _released = client.DisposeAsync().AsTask();
+            await client.DisposeAsync();
         ApplyStatus(null, new LinkStatus(LinkState.Stopped, "Déconnecté"));
-        Light.Reset();
-        Blind.Reset();
-        Temperature.Reset();
-        return _released;
     }
 
-    private void ApplyStatus(IRoomConnection? source, LinkStatus status)
+    private void ApplyStatus(PersonifyClient? source, LinkStatus status)
     {
         if (source is not null && !ReferenceEquals(source, _client))
             return; // événement d'une ancienne connexion
@@ -269,12 +248,12 @@ public sealed class MainViewModel : ObservableObject
             _countdown.Start();
         else
             _countdown.Stop();
-        OnPropertiesChanged(nameof(State), nameof(IsConnected), nameof(CanWrite), nameof(IsRunning), nameof(StatusText), nameof(StatusBrush),
-            nameof(ShowBanner), nameof(CanRetry), nameof(CanAuthenticate), nameof(BannerText), nameof(IsBusy), nameof(ConnectButtonText), nameof(ConnectButtonToolTip),
+        OnPropertiesChanged(nameof(State), nameof(IsConnected), nameof(IsRunning), nameof(StatusText), nameof(StatusBrush),
+            nameof(ShowBanner), nameof(BannerText), nameof(IsBusy), nameof(ConnectButtonText), nameof(ConnectButtonToolTip),
             nameof(CanDecreaseTemperature), nameof(CanIncreaseTemperature));
     }
 
-    private void ApplyState(IRoomConnection source, ModuleState state)
+    private void ApplyState(PersonifyClient source, ModuleState state)
     {
         if (!ReferenceEquals(source, _client))
             return;
@@ -283,19 +262,24 @@ public sealed class MainViewModel : ObservableObject
         Temperature.SetFromDevice(state.TemperatureAuto ? state.TemperatureFeedback : state.TemperatureSetpoint, state.TemperatureAuto);
     }
 
-    private Func<ControlPoint, float?, Task>? CaptureSend()
+    private async Task SendAsync(ControlPoint point, float value)
     {
         var client = _client;
-        if (!CanWrite || client?.CaptureWriter() is not { } write)
-            return null;
-        return async (point, value) =>
-        {
-            if (!CanWrite || !ReferenceEquals(client, _client))
-                return;
-            var outcome = await write(point, value);
-            if (!outcome.Success && ReferenceEquals(client, _client))
-                ShowNoticeMessage($"Commande non envoyée : {outcome.Message}");
-        };
+        if (client is null)
+            return;
+        var outcome = await client.WriteAsync(point, value);
+        if (!outcome.Success)
+            ShowNoticeMessage($"Commande non envoyée : {outcome.Message}");
+    }
+
+    private async Task SendAutoAsync(ControlPoint point)
+    {
+        var client = _client;
+        if (client is null)
+            return;
+        var outcome = await client.WriteAutoAsync(point);
+        if (!outcome.Success)
+            ShowNoticeMessage($"Mode Auto non envoyé : {outcome.Message}");
     }
 
     private void ShowNoticeMessage(string message)

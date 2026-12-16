@@ -3,8 +3,7 @@ using PersonifyFromPC.Core;
 
 // Outil de diagnostic en ligne de commande (lecture seule) :
 //   personify-cli scan [secondes]     liste les modules Personify à portée
-//   personify-cli rooms              liste l'inventaire Windows vérifié
-//   personify-cli read [id-Windows]   choix explicite, puis lecture de l'état
+//   personify-cli read <adresse>      se connecte et affiche l'état + les tableaux bruts
 
 Console.OutputEncoding = System.Text.Encoding.UTF8;
 var command = args.FirstOrDefault()?.ToLowerInvariant();
@@ -13,55 +12,18 @@ switch (command)
 {
     case "scan":
         return await ScanAsync(args.Length > 1 && int.TryParse(args[1], out var s) ? s : 10);
-    case "rooms" when args.Length == 1:
-    case "read" when args.Length <= 2:
-        try
-        {
-            var rooms = await RoomInventory.ListAsync();
-            if (rooms.Count == 0)
-            {
-                Console.Error.WriteLine("Aucune salle vérifiable dans les associations Windows de ce PC.");
-                return 2;
-            }
-            if (args.Length == 1)
-            {
-                for (int i = 0; i < rooms.Count; i++)
-                    Console.WriteLine($"{i + 1}. {rooms[i].Name} · {Protocol.FormatAddress(rooms[i].Address)}\n   ID Windows : {rooms[i].EndpointId}");
-                if (command == "rooms")
-                    return 0;
-                if (Console.IsInputRedirected)
-                {
-                    Console.Error.WriteLine("Indique l’ID Windows exact de la salle en argument de read.");
-                    return 1;
-                }
-                Console.Write("Numéro de la salle à lire (Entrée pour annuler) : ");
-                if (!int.TryParse(Console.ReadLine(), out int n) || n < 1 || n > rooms.Count)
-                    return 1;
-                return await ReadAsync(rooms[n - 1]);
-            }
-            var room = rooms.SingleOrDefault(r => string.Equals(r.EndpointId, args[1], StringComparison.OrdinalIgnoreCase));
-            if (room is not null)
-                return await ReadAsync(room);
-            Console.Error.WriteLine("ID Windows absent de l’inventaire vérifié. Utilise rooms ; une adresse radio ne suffit pas.");
-            return 1;
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine(ex.Message);
-            return 3;
-        }
+    case "read" when args.Length > 1:
+        return await ReadAsync(args[1]);
     default:
         Console.WriteLine("Usage :");
         Console.WriteLine("  personify-cli scan [secondes]   liste les modules à portée (nom de pièce, adresse, RSSI)");
-        Console.WriteLine("  personify-cli rooms             liste les salles associées et authentifiées de ce PC");
-        Console.WriteLine("  personify-cli read              choisir une salle dans la liste pour lire son état");
-        Console.WriteLine("  personify-cli read \"<ID Windows>\"   lire la salle indiquée par son ID exact (commande rooms)");
+        Console.WriteLine("  personify-cli read <adresse>    lit l'état d'un module, ex. read AA:BB:CC:11:22:33");
         return 1;
 }
 
 static async Task<int> ScanAsync(int seconds)
 {
-    Console.WriteLine($"Scan BLE pendant {seconds} s… Les annonces et le signal ne prouvent pas l’identité de la salle.");
+    Console.WriteLine($"Scan BLE pendant {seconds} s…");
     try
     {
         var modules = await DeviceScanner.ScanAsync(TimeSpan.FromSeconds(seconds));
@@ -81,22 +43,21 @@ static async Task<int> ScanAsync(int seconds)
     }
 }
 
-static async Task<int> ReadAsync(ConfirmedRoom room)
+static async Task<int> ReadAsync(string addressText)
 {
+    if (!Protocol.TryParseAddress(addressText, out var address))
+    {
+        Console.Error.WriteLine("Adresse invalide.");
+        return 1;
+    }
+
     Log.Echo = Console.WriteLine;
-    await using var client = new PersonifyClient(room);
+    await using var client = new PersonifyClient(address);
     var done = new TaskCompletionSource<ModuleState>(TaskCreationOptions.RunContinuationsAsynchronously);
-    var blocked = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
     client.StateUpdated += (_, state) => done.TrySetResult(state);
-    client.StatusChanged += (_, status) => { if (status.State == LinkState.Blocked) blocked.TrySetResult(status.Message); };
     client.Start();
 
-    var finished = await Task.WhenAny(done.Task, blocked.Task, Task.Delay(TimeSpan.FromSeconds(45)));
-    if (finished == blocked.Task)
-    {
-        Console.Error.WriteLine(await blocked.Task);
-        return 2;
-    }
+    var finished = await Task.WhenAny(done.Task, Task.Delay(TimeSpan.FromSeconds(45)));
     if (finished != done.Task)
     {
         Console.Error.WriteLine($"Pas de lecture en 45 s : {client.Status.Message}");

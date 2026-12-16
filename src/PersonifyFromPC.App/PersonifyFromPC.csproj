@@ -11,7 +11,6 @@
     <Resource Include="Assets\logo.png" />
   </ItemGroup>
   <ItemGroup>
-    <InternalsVisibleTo Include="PersonifyFromPC.Tests" />
     <ProjectReference Include="..\PersonifyFromPC.Core\PersonifyFromPC.Core.csproj" />
   </ItemGroup>
 </Project>
