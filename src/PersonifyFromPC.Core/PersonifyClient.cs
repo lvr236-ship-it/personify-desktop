@@ -124,7 +124,7 @@ public sealed class PersonifyClient : IAsyncDisposable
         return WritePayloadAsync(point, $"{point.Key}={point.Clamp(value)}", payload, ct);
     }
 
-    /// <summary>Passe le point en mode Auto (consigne NaN, cahier des charges §5.3).</summary>
+    /// <summary>Passe le point en mode Auto (consigne NaN, voir docs/PROTOCOLE.md).</summary>
     public Task<WriteOutcome> WriteAutoAsync(ControlPoint point, CancellationToken ct = default)
     {
         byte[] payload;

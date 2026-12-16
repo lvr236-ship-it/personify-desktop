@@ -46,13 +46,14 @@ public static class Snapshot
         if (root.ActualWidth < 1)
             return;
         // Rendu direct de l'élément : son décalage (marge) est conservé, on l'ajoute des deux côtés.
-        var dpi = VisualTreeHelper.GetDpi(root);
+        // Au moins 2x, quelle que soit la mise à l'échelle de l'écran : captures nettes dans le README.
+        var scale = Math.Max(2.0, VisualTreeHelper.GetDpi(root).DpiScaleX);
         var offset = VisualTreeHelper.GetOffset(root);
         var width = root.ActualWidth + 2 * offset.X;
         var height = root.ActualHeight + 2 * offset.Y;
         var bitmap = new RenderTargetBitmap(
-            (int)Math.Ceiling(width * dpi.DpiScaleX), (int)Math.Ceiling(height * dpi.DpiScaleY),
-            dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+            (int)Math.Ceiling(width * scale), (int)Math.Ceiling(height * scale),
+            96 * scale, 96 * scale, PixelFormats.Pbgra32);
         if (background is not null)
         {
             var fill = new DrawingVisual();

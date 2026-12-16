@@ -30,7 +30,7 @@ public sealed record ControlPoint(
 }
 
 /// <summary>
-/// Protocole BLE du module (rétro-ingénié et validé en réel, voir docs/CAHIER_DES_CHARGES.md §4-5).
+/// Protocole BLE du module (rétro-ingénié et validé en réel, voir docs/PROTOCOLE.md).
 /// </summary>
 public static class Protocol
 {
@@ -102,7 +102,7 @@ public static class Protocol
 
     /// <summary>
     /// Trame qui passe le point en mode Auto : même (tableau, offset) qu'une consigne, valeur NaN
-    /// (cahier des charges §5.3). Pour revenir en manuel, il suffit d'écrire une valeur numérique.
+    /// (docs/PROTOCOLE.md). Pour revenir en manuel, il suffit d'écrire une valeur numérique.
     /// </summary>
     public static byte[] EncodeAuto(ControlPoint point)
     {

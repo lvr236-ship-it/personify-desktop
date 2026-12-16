@@ -22,7 +22,7 @@ Prendre l'exe correspondant au PC dans la dernière [release](https://github.com
 
 Les empreintes SHA-256 sont dans `SHA256SUMS` (voir [docs/PUBLICATION.md](docs/PUBLICATION.md)).
 
-Le cahier des charges complet (cartographie GATT, protocole, limites) est dans [docs/CAHIER_DES_CHARGES.md](docs/CAHIER_DES_CHARGES.md).
+Le protocole BLE (cartographie GATT, trames, mode Auto) est décrit dans [docs/PROTOCOLE.md](docs/PROTOCOLE.md).
 
 ## Utilisation
 
@@ -32,7 +32,7 @@ Le cahier des charges complet (cartographie GATT, protocole, limites) est dans [
 
 **Le module n'accepte qu'une connexion à la fois.** Si *my Personify* est ouvert sur un téléphone à proximité, l'appli affiche un bandeau jaune et retente toute seule. L'inverse vaut aussi : cliquer **Libérer** (ou fermer l'appli) pour laisser le téléphone se connecter.
 
-**Mode Auto :** une commande peut être acceptée par le module sans effet physique tant que le mode Auto est actif. Le format BLE est maintenant décodé (cahier des charges §5.3) : il n'y a pas de drapeau séparé, une consigne NaN signifie Auto et toute valeur numérique repasse en manuel. Depuis la v1.2, un bouton **Auto** discret (lumière, température) remet le module en Auto. Bouger le curseur ou toucher − / + repasse en manuel. Une priorité de l'interrupteur mural peut encore s'appliquer.
+**Mode Auto :** une commande peut être acceptée par le module sans effet physique tant que le mode Auto est actif. Le format BLE est maintenant décodé ([docs/PROTOCOLE.md](docs/PROTOCOLE.md)) : il n'y a pas de drapeau séparé, une consigne NaN signifie Auto et toute valeur numérique repasse en manuel. Depuis la v1.2, un bouton **Auto** discret (lumière, température) remet le module en Auto. Bouger le curseur ou toucher − / + repasse en manuel. Une priorité de l'interrupteur mural peut encore s'appliquer.
 
 **Température :** c'est une **consigne relative** (écart par rapport à la normale, ex. +1,5), pas une température absolue. La plage est bornée à ±3 °C par prudence (hypothèse, voir `Protocol.TemperatureSetpoint`).
 
@@ -78,4 +78,4 @@ Chaque valeur est un `ControlPoint` (ID de tableau, offset, caractéristique de 
 
 ## Hors v1 / pistes
 
-Mode Auto du store, contrôle par sous-groupe (service `00010000`), ventilation / CVC / CO2 / scènes. Voir la section 9 du cahier des charges.
+Mode Auto du store, contrôle par sous-groupe (service `00010000`), ventilation / CVC / CO2 / scènes. Voir [docs/PROTOCOLE.md](docs/PROTOCOLE.md).
